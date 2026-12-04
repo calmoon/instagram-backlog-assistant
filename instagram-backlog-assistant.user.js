@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram DM Backlog Assistant
 // @namespace    ig-backlog-assistant
-// @version      2.0.1
+// @version      2.0.2
 // @description  Fila dos compartilhamentos recebidos numa DM, do mais antigo pro mais novo, com pulo instantâneo, destaque, progresso salvo e resposta rápida pelo visualizador. Só age no Instagram quando você aciona um botão ou atalho do painel.
 // @homepageURL  https://github.com/calmoon/instagram-backlog-assistant
 // @supportURL   https://github.com/calmoon/instagram-backlog-assistant/issues
@@ -187,7 +187,7 @@
         localStorage.setItem(STORE_PREFIX + key, JSON.stringify(value));
       } catch (e) {
         log('Falha ao salvar', key, e);
-        setStatus('⚠️ Não consegui salvar o progresso (armazenamento cheio?)');
+        setStatus('⚠️ Não foi possível salvar o progresso (armazenamento cheio?)');
       }
     },
     del(key) {
@@ -1026,7 +1026,7 @@
     el = el && el.isConnected ? el : await ensureRendered(target);
     const btn = el && messageAction(el, SEL.replyBtn);
     if (!btn) {
-      setStatus('Não achei o botão Responder desta mensagem.', null, 4000);
+      setStatus('Botão Responder desta mensagem não encontrado.', null, 4000);
       return;
     }
     btn.click(); // abre a resposta nativa do Instagram (que joga a conversa pro fim)
@@ -1215,7 +1215,7 @@
     const el = await ensureRendered(item);
     const btn = el && messageAction(el, SEL.replyBtn);
     if (!btn) {
-      setStatus('Não achei o botão Responder desta mensagem.', null, 4000);
+      setStatus('Botão Responder desta mensagem não encontrado.', null, 4000);
       return false;
     }
     let box = composerBox();
@@ -1228,7 +1228,7 @@
     box = composerBox();
     if (!box) {
       await cancelReplyMode();
-      setStatus('Não achei a caixa de mensagem.', null, 4000);
+      setStatus('Caixa de mensagem não encontrada.', null, 4000);
       return false;
     }
     box.focus();
@@ -1262,7 +1262,7 @@
     if (send) send.click();
     else box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
     const ok = await waitHandled(item, 'reply', sentAt);
-    setStatus(ok ? '✓ Resposta enviada.' : 'Enviei, mas ainda não vi a resposta chegar na conversa. Confira.', null, 4000);
+    setStatus(ok ? '✓ Resposta enviada.' : 'Resposta enviada, mas ainda não apareceu na conversa. Confira.', null, 4000);
     return ok;
   }
 
@@ -1293,7 +1293,7 @@
     const el = await ensureRendered(item);
     const btn = el && messageAction(el, SEL.reactBtn);
     if (!btn) {
-      setStatus('Não achei o botão de reação desta mensagem.', null, 4000);
+      setStatus('Botão de reação desta mensagem não encontrado.', null, 4000);
       return false;
     }
     btn.click();
@@ -1318,8 +1318,8 @@
     // escolher o mesmo emoji de novo remove a reação; outro emoji troca
     option.click();
     const ok = await waitReaction(item, mode === 'remove' ? '' : emoji);
-    const done = mode === 'remove' ? 'Reação removida' : mode === 'swap' ? `Trocou pra ${emoji}` : `Reagiu ${emoji}`;
-    setStatus(ok ? `✓ ${done}` : `Tentei ${verb}, mas ainda não vi isso na conversa. Confira.`, null, 3500);
+    const done = mode === 'remove' ? 'Reação removida' : mode === 'swap' ? `Reação trocada pra ${emoji}` : `Reação ${emoji} enviada`;
+    setStatus(ok ? `✓ ${done}` : `Opção escolhida pra ${verb}, mas a mudança ainda não apareceu na conversa. Confira.`, null, 3500);
     return ok;
   }
 
@@ -1344,7 +1344,7 @@
     // a mídia é o maior botão dentro da mensagem (o link pequeno é o @autor, que abre o perfil)
     const media = [...el.querySelectorAll('[role="button"]')].filter((b) => b.getBoundingClientRect().height > 80).sort((a, b) => b.getBoundingClientRect().height - a.getBoundingClientRect().height)[0];
     if (!media) {
-      setStatus('Não achei a mídia desta mensagem.', null, 3500);
+      setStatus('Mídia desta mensagem não encontrada.', null, 3500);
       return false;
     }
     app.viewerFlag = true;
@@ -1692,7 +1692,7 @@
     await loadHistory(ts - 1, 'Carregando histórico');
     const it = app.sorted.find((x) => x.ts >= ts && eligible(x));
     if (!it) {
-      setStatus('Nenhum item dela a partir dessa data.', null, 4000);
+      setStatus('Nenhum item da outra pessoa a partir dessa data.', null, 4000);
       return;
     }
     showPreview(it, `Primeiro item a partir de ${fmtDay.format(ts)}.`);
@@ -1703,7 +1703,7 @@
     await loadHistory(yearAgo, 'Procurando o último item que você já tratou', () => handledEligible().length > 0);
     const handled = handledEligible();
     if (!handled.length) {
-      setStatus('Não achei nenhuma reação ou resposta sua. Use a data ou o clique.', null, 5000);
+      setStatus('Nenhuma reação ou resposta sua encontrada. Use a data ou o clique.', null, 5000);
       return;
     }
     const last = handled[handled.length - 1];
@@ -1769,7 +1769,7 @@
     if (!it && rec) it = app.sorted.find((x) => x.ts >= +rec.timestamp_ms && eligible(x));
     stopPicking();
     if (!it) {
-      setStatus('Não há itens dela a partir dessa mensagem.', null, 4000);
+      setStatus('Nenhum item da outra pessoa a partir dessa mensagem.', null, 4000);
       return;
     }
     showPreview(it, 'Mensagem escolhida por clique.');
@@ -1783,7 +1783,7 @@
       await navigator.clipboard.writeText(data);
       setStatus('Backup copiado para a área de transferência.', null, 3500);
     } catch (e) {
-      setStatus('Não consegui copiar o backup.', null, 3500);
+      setStatus('Não foi possível copiar o backup.', null, 3500);
     }
   }
   function restoreBackup() {
@@ -2643,7 +2643,7 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     } else {
       if (!left) body.append(h('div', { class: 'iba-empty' }, h('b', null, '🎉'), 'Tudo em dia! Novos compartilhamentos entram no fim da fila sozinhos.'));
       if (cur && app.located === false)
-        body.append(h('div', { class: 'iba-warn' }, 'Não encontrei este item na conversa. ', h('a', { onclick: actCenter }, 'Tentar de novo')));
+        body.append(h('div', { class: 'iba-warn' }, 'Item não encontrado na conversa. ', h('a', { onclick: actCenter }, 'Tentar de novo')));
       if (app.prefs.list) body.append(listView(q, cur));
       else if (cur) body.append(itemCard(cur, q));
       body.append(navRow(q, cur));
@@ -2719,7 +2719,7 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
             }),
             h('span', null, label, hint ? h('small', null, hint) : '')
           );
-        box.append(opt('Contar como feito o que já reagi ou respondi', `${nHandled} itens desde o início`, 'autoDone'));
+        box.append(opt('Contar como feitos os itens que você já respondeu ou reagiu', `${nHandled} itens desde o início`, 'autoDone'));
         box.append(opt('Ocultar stories expirados', 'Não dá pra assistir mesmo', 'hideExpired'));
         box.append(opt('Voltar ao item depois de enviar mensagem', 'Quando o item atual estava na tela; o Instagram joga a conversa pro fim', 'holdOnSend'));
         box.append(opt('Avançar sozinho no visualizador', 'Depois de reagir ou responder por lá, marca como feito e abre o próximo', 'autoAdvance'));
