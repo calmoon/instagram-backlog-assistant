@@ -16,7 +16,7 @@ No Tampermonkey em Chrome recente, também é preciso ligar **Permitir scripts d
 
 ## Como usar
 
-1. Na conversa, clique na pílula **📥 Backlog**.
+1. Na conversa, clique na pílula **📥 Backlog**, na barra do topo, ao lado dos ícones de ligação.
 2. Escolha onde o backlog começa: por **data**, **clicando numa mensagem** ou pela **sugestão**, que começa logo depois do último item em que você reagiu ou respondeu. Confira o início destacado em verde e confirme.
 3. O item atual fica destacado em amarelo na conversa. Veja, reaja ou responda e clique em **Feito ▶** pra ir pro próximo.
 
@@ -30,7 +30,7 @@ No Tampermonkey em Chrome recente, também é preciso ligar **Permitir scripts d
 | `O` | abre o item no visualizador do Instagram |
 | `R` | responde ao item sem a conversa pular pro fim |
 | `L` | mostra a lista de todos os itens |
-| `H` | recolhe o painel |
+| `H` | recolhe o painel numa pílula na barra do topo |
 
 Os atalhos não funcionam enquanto você digita na caixa de mensagem.
 

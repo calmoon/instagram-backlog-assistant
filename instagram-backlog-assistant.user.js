@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram DM Backlog Assistant
 // @namespace    ig-backlog-assistant
-// @version      2.0.0
+// @version      2.0.1
 // @description  Fila dos compartilhamentos recebidos numa DM, do mais antigo pro mais novo, com pulo instantâneo, destaque, progresso salvo e resposta rápida pelo visualizador. Só age no Instagram quando você aciona um botão ou atalho do painel.
 // @homepageURL  https://github.com/calmoon/instagram-backlog-assistant
 // @supportURL   https://github.com/calmoon/instagram-backlog-assistant/issues
@@ -89,6 +89,10 @@
     composer: '[role="textbox"][contenteditable="true"]',
     sendBtn: '[role="button"][aria-label="Enviar"], [role="button"][aria-label="Send"]',
     cancelReply: '[aria-label="Cancelar resposta"], [aria-label="Cancel reply"]',
+    // ícones da barra do topo da conversa (a pílula do painel fica à esquerda deles)
+    headerIcon:
+      'svg[aria-label="Ligação de áudio"], svg[aria-label="Ligação de vídeo"], svg[aria-label="Informações da conversa"], ' +
+      'svg[aria-label="Audio call"], svg[aria-label="Video call"], svg[aria-label="Conversation information"]',
     // visualizador do Instagram (modal de post/reel aberto a partir da DM)
     dialog: '[role="dialog"]',
     viewerPath: /^\/(?:p|reel|reels|tv)\/([^/?#]+)/,
@@ -1725,6 +1729,11 @@
     app.st.currentId = null;
     app.previewItem = null;
     app.view = 'main';
+    // conversa recém-configurada abre o painel no estado padrão: aberto, seções recolhidas, sem lista
+    app.prefs.collapsed = false;
+    app.prefs.list = false;
+    for (const key of Object.keys(app.prefs.open)) app.prefs.open[key] = false;
+    savePrefs();
     const q = queue();
     const first = q.find((x) => !isDone(x)) || q[0];
     if (first) app.st.currentId = first.id;
@@ -1885,6 +1894,9 @@
     try {
       const m = location.pathname.match(SEL.threadPath);
       const pathId = m ? m[1] : null;
+      // pílula na barra do topo: acompanha o lugar dos ícones (barra carregando, painel ⓘ aberto…)
+      const pillRoot = isPillView() && !collapseAnimating && document.getElementById('iba-root');
+      if (pillRoot && pillRoot.firstElementChild) applyPos(pillRoot);
       // visualizador do Instagram aberto por cima da conversa: mostra o painel de resposta rápida
       if (app.viewerBusy) return; // trocando de item no visualizador (fecha e reabre)
       const viewerNow = !!(app.pathId && app.st && app.st.startConfirmed && isViewerOpen());
@@ -2094,6 +2106,16 @@
 .iba-pill{background:#1c1c1e;border:1px solid #3a3a3c;border-radius:22px;padding:9px 15px;cursor:pointer;font-weight:700;box-shadow:0 6px 20px rgba(0,0,0,.45);display:flex;gap:8px;align-items:center;color:#f5f5f5}
 .iba-pill:hover{background:#28282b}
 .iba-pill small{color:#a8a8a8;font-weight:500}
+/* pílula "começar" ainda não clicada: borda em gradiente girando, onda que se espalha e o 📥 dando um pulinho */
+.iba-start-ic{display:inline-block;margin-right:-3px}
+@property --iba-a{syntax:'<angle>';inherits:false;initial-value:0deg}
+.iba-pill.iba-start{border:1.5px solid transparent;--iba-ring:conic-gradient(from var(--iba-a),#feda75,#fa7e1e,#d62976,#962fbf,#4f5bd5,#feda75);background:linear-gradient(#1c1c1e,#1c1c1e) padding-box,var(--iba-ring) border-box;animation:iba-ring-spin 3s linear infinite,iba-call 2.8s ease-out infinite}
+.iba-pill.iba-start:hover{background:linear-gradient(#28282b,#28282b) padding-box,var(--iba-ring) border-box}
+.iba-pill.iba-start .iba-start-ic{transform-origin:50% 85%;animation:iba-nudge 2.8s ease-in-out infinite}
+@keyframes iba-ring-spin{to{--iba-a:360deg}}
+@keyframes iba-call{0%{box-shadow:0 6px 20px rgba(0,0,0,.45),0 0 0 0 rgba(214,41,118,.55)}75%,100%{box-shadow:0 6px 20px rgba(0,0,0,.45),0 0 0 24px rgba(214,41,118,0)}}
+@keyframes iba-nudge{0%,60%,100%{transform:none}66%{transform:translateY(-4px) rotate(-10deg)}73%{transform:translateY(0) rotate(7deg)}80%{transform:rotate(-3deg)}87%{transform:none}}
+@media (prefers-reduced-motion:reduce){.iba-pill.iba-start,.iba-pill.iba-start .iba-start-ic{animation:none}}
 .iba-input{background:#2a2a2d;border:1px solid #48484b;color:#fff;border-radius:9px;padding:7px 8px;flex:1;color-scheme:dark;font:inherit}
 .iba-h{font-weight:700;font-size:14px;margin-bottom:4px}
 .iba-p{font-size:12px;color:#a8a8a8;margin:0 0 10px}
@@ -2184,9 +2206,22 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
       root.style.top = '64px';
       return;
     }
+    // As pílulas (painel recolhido e "começar" de conversa sem backlog) ficam na barra do topo da
+    // conversa, à esquerda dos ícones de ligação, onde não cobrem mensagem nenhuma.
+    const isPill = isPillView();
+    const slot = isPill ? headerSlot() : null;
+    if (slot) {
+      const pill = root.querySelector(':scope > .iba-pill');
+      const ph = pill ? pill.getBoundingClientRect().height : 39;
+      root.style.left = root.style.bottom = 'auto';
+      // right conta a partir da área visível, sem a barra de rolagem da página (clientWidth)
+      root.style.right = Math.max(8, Math.round(document.documentElement.clientWidth - slot.left + 12)) + 'px';
+      root.style.top = Math.max(4, Math.round(slot.cy - ph / 2)) + 'px';
+      return;
+    }
     // posição arrastada: presa pela borda de cima (cresce pra baixo) ou de baixo (cresce pra cima),
-    // conforme anchoredPos(). A pílula do painel recolhido fica sempre no canto padrão (inferior direito).
-    const p = app.prefs.collapsed && app.view === 'main' ? null : app.prefs.pos;
+    // conforme anchoredPos(). Pílula sem barra do topo na tela: canto padrão (inferior direito).
+    const p = isPill ? null : app.prefs.pos;
     if (p && isFinite(p.left) && (isFinite(p.bottom) || isFinite(p.top))) {
       root.style.left = Math.max(0, Math.min(window.innerWidth - 60, p.left)) + 'px';
       root.style.right = 'auto';
@@ -2203,6 +2238,18 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
       root.style.right = '24px';
       root.style.bottom = Math.max(16, Math.round(window.innerHeight - bottomLimit() + 12)) + 'px';
     }
+  }
+  const isPillView = () => app.view === 'pill' || (app.view === 'main' && !app.viewerActive && app.prefs.collapsed);
+  // Lugar da pílula na barra do topo: borda esquerda do primeiro ícone (ligação…) e o centro vertical dele.
+  function headerSlot() {
+    let best = null;
+    for (const svg of document.querySelectorAll(SEL.headerIcon)) {
+      if (inSnap(svg)) continue;
+      const r = (svg.closest('[role="button"]') || svg).getBoundingClientRect();
+      if (!r.width || r.top < 0 || r.bottom > 140) continue;
+      if (!best || r.left < best.left) best = { left: r.left, cy: r.top + r.height / 2 };
+    }
+    return best;
   }
   // Limite de baixo do painel: o topo da caixa de mensagem da DM (a "pílula" arredondada; acompanha a
   // caixa crescendo ou a barra "Respondendo a…"). Sem caixa na tela, o rodapé da janela.
@@ -2278,7 +2325,7 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     if (app.statusPct != null) el.append(h('div', { class: 'sb' }, h('i', { style: `width:${Math.round(app.statusPct * 100)}%` })));
   }
 
-  // Recolher: o painel encolhe até a pílula no canto inferior direito. Expandir: cresce da pílula
+  // Recolher: o painel encolhe até a pílula na barra do topo. Expandir: cresce da pílula
   // de volta pra posição onde estava. Sem animação se o sistema pedir "reduzir movimento".
   let collapseAnimating = false;
   async function toggleCollapse() {
@@ -2924,7 +2971,17 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     root.style.display = '';
 
     if (app.view === 'pill') {
-      root.append(h('button', { class: 'iba-pill', title: 'Organizar os compartilhamentos desta conversa', onclick: openSetup }, '📥 Backlog', h('small', null, 'começar')));
+      // a animação de destaque só aparece até o primeiro clique (pra quem acabou de instalar)
+      const onStart = () => {
+        if (!app.prefs.seenStart) {
+          app.prefs.seenStart = true;
+          savePrefs();
+        }
+        openSetup();
+      };
+      const cls = 'iba-pill' + (app.prefs.seenStart ? '' : ' iba-start');
+      root.append(h('button', { class: cls, title: 'Organizar os compartilhamentos desta conversa', onclick: onStart }, h('span', { class: 'iba-start-ic' }, '📥'), 'Backlog', h('small', null, 'começar')));
+      applyPos(root); // centraliza na barra do topo com a altura real da pílula
       return;
     }
     if (app.view === 'main' && app.viewerActive && app.st) {
@@ -2940,6 +2997,7 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
       const q = queue();
       const done = q.filter(isDone).length;
       root.append(h('button', { class: 'iba-pill', title: 'Abrir painel (H)', onclick: toggleCollapse }, '📥', `${done}/${q.length}`, h('small', null, `${q.length - done} restantes`), testBadge()));
+      applyPos(root);
       return;
     }
 
