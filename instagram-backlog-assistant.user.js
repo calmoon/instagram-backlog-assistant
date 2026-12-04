@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Instagram DM Backlog Assistant
 // @namespace    ig-backlog-assistant
-// @version      1.1.0
-// @description  Fila dos compartilhamentos recebidos numa DM, do mais antigo pro mais novo, com pulo instantâneo, destaque e progresso salvo. Só lê e rola a página: nunca envia, reage ou clica em nada do Instagram.
+// @version      2.0.0
+// @description  Fila dos compartilhamentos recebidos numa DM, do mais antigo pro mais novo, com pulo instantâneo, destaque, progresso salvo e resposta rápida pelo visualizador. Só age no Instagram quando você aciona um botão ou atalho do painel.
 // @homepageURL  https://github.com/calmoon/instagram-backlog-assistant
 // @supportURL   https://github.com/calmoon/instagram-backlog-assistant/issues
 // @updateURL    https://raw.githubusercontent.com/calmoon/instagram-backlog-assistant/main/instagram-backlog-assistant.user.js
@@ -31,7 +31,43 @@
     TICK_MS: 1000, // varredura periódica (novas mensagens, troca de conversa)
     STORAGE_PREFIX: 'igBacklog:v1:',
     UNDO_LIMIT: 300,
+    TYPING_GAP_MS: 600, // tecla a menos disso da anterior conta como digitação, não como atalho
+    SHORTCUT_DELAY_MS: 220, // o atalho espera esse tempo; se outra tecla vier, era digitação e é cancelado
   };
+
+  /* =====================================================================
+   * MODO DE TESTE (só para desenvolvimento)
+   * Ativado por aba: abra a conversa com ?iba_test=N (N = quantos compartilhamentos
+   * recentes entram na fila; padrão 15). Desativa com ?iba_test=off.
+   * Usa um armazenamento separado: não lê nem altera o progresso normal.
+   * ===================================================================== */
+  const TEST_FLAG = 'igBacklog:testMode';
+  const TEST_N = (() => {
+    try {
+      const p = new URLSearchParams(location.search).get('iba_test');
+      if (p === 'off' || p === '0') sessionStorage.removeItem(TEST_FLAG);
+      else if (p !== null) sessionStorage.setItem(TEST_FLAG, p || '15');
+      const v = sessionStorage.getItem(TEST_FLAG);
+      return v ? Math.max(1, parseInt(v, 10) || 15) : 0;
+    } catch (e) {
+      return 0;
+    }
+  })();
+  const STORE_PREFIX = CONFIG.STORAGE_PREFIX + (TEST_N ? 'test:' : '');
+  // ?iba_mine=1 (só junto do modo de teste): as minhas próprias mensagens também entram na fila.
+  // Serve pra testar numa conversa com uma conta própria. Nesse caso, e só se a conversa não tiver
+  // NENHUMA mensagem da outra pessoa, enviar/reagir deixam de ser ensaio (ver dryRun()).
+  const TEST_MINE_FLAG = 'igBacklog:testMine';
+  const TEST_MINE = (() => {
+    try {
+      const p = new URLSearchParams(location.search).get('iba_mine');
+      if (p === 'off' || p === '0') sessionStorage.removeItem(TEST_MINE_FLAG);
+      else if (p !== null) sessionStorage.setItem(TEST_MINE_FLAG, '1');
+      return !!TEST_N && sessionStorage.getItem(TEST_MINE_FLAG) === '1';
+    } catch (e) {
+      return false;
+    }
+  })();
 
   /* =====================================================================
    * SELETORES E CHAVES INTERNAS DO INSTAGRAM
@@ -44,7 +80,22 @@
     threadPath: /^\/direct\/t\/([^/?#]+)/,
     // campos onde o usuário digita (atalhos de teclado ficam desligados neles)
     typing: 'input, textarea, select, [contenteditable=""], [contenteditable="true"], [role="textbox"]',
+    // botões de ação de cada mensagem (ficam no DOM mesmo escondidos; aparecem no hover)
+    replyBtn: '[role="button"][aria-label^="Responda à mensagem"], [role="button"][aria-label^="Reply to"]',
+    reactBtn: '[role="button"][aria-label^="Envie um uma reação"], [role="button"][aria-label^="Envie uma reação"], [role="button"][aria-label^="React to"]',
+    // grupo de ações que aparece no hover da mensagem (Reagir, Responder, Mais)
+    actionsGroup: '[role="group"][aria-label="Message actions"], [role="group"][aria-label="Ações da mensagem"]',
+    // caixa de mensagem da DM e botões ao redor dela
+    composer: '[role="textbox"][contenteditable="true"]',
+    sendBtn: '[role="button"][aria-label="Enviar"], [role="button"][aria-label="Send"]',
+    cancelReply: '[aria-label="Cancelar resposta"], [aria-label="Cancel reply"]',
+    // visualizador do Instagram (modal de post/reel aberto a partir da DM)
+    dialog: '[role="dialog"]',
+    viewerPath: /^\/(?:p|reel|reels|tv)\/([^/?#]+)/,
+    viewerClose: '[aria-label="Fechar"], [aria-label="Close"]',
   };
+  // reações rápidas do Instagram, na ordem do seletor (teclas 1–6 no visualizador)
+  const QUICK_REACTIONS = ['❤️', '😂', '😮', '😢', '😡', '👍'];
   const RELAY = {
     // registros do store Relay (cache de dados do Instagram Web)
     threadPrefix: 'XFBIGDirectViewerThread:',
@@ -75,11 +126,15 @@
   /* =====================================================================
    * UTILITÁRIOS
    * ===================================================================== */
+  // GM_info é fornecido pelo gerenciador de userscripts mesmo com @grant none
+  const SCRIPT_VERSION = typeof GM_info !== 'undefined' && GM_info.script ? GM_info.script.version : '?';
   const log = (...a) => console.log('%c[Backlog]', 'color:#0095f6;font-weight:bold', ...a);
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const fmtFull = new Intl.DateTimeFormat('pt-BR', { weekday: 'short', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
   const fmtDay = new Intl.DateTimeFormat('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric' });
   const fmtShort = new Intl.DateTimeFormat('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+  const fmtTime = new Intl.DateTimeFormat('pt-BR', { hour: '2-digit', minute: '2-digit' });
+  const fmtDayHead = new Intl.DateTimeFormat('pt-BR', { weekday: 'long', day: '2-digit', month: 'short' });
   const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
   const trunc = (s, n) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
   const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
@@ -117,7 +172,7 @@
   const storage = {
     get(key, fallback) {
       try {
-        const v = localStorage.getItem(CONFIG.STORAGE_PREFIX + key);
+        const v = localStorage.getItem(STORE_PREFIX + key);
         return v == null ? fallback : JSON.parse(v);
       } catch (e) {
         return fallback;
@@ -125,14 +180,14 @@
     },
     set(key, value) {
       try {
-        localStorage.setItem(CONFIG.STORAGE_PREFIX + key, JSON.stringify(value));
+        localStorage.setItem(STORE_PREFIX + key, JSON.stringify(value));
       } catch (e) {
         log('Falha ao salvar', key, e);
         setStatus('⚠️ Não consegui salvar o progresso (armazenamento cheio?)');
       }
     },
     del(key) {
-      localStorage.removeItem(CONFIG.STORAGE_PREFIX + key);
+      localStorage.removeItem(STORE_PREFIX + key);
     },
   };
 
@@ -148,6 +203,8 @@
         types: Object.fromEntries(Object.entries(TYPES).map(([k, t]) => [k, t.def])),
         autoDone: true,
         hideExpired: true,
+        holdOnSend: true, // depois de enviar mensagem com o item na tela, volta pro item
+        autoAdvance: false, // no visualizador: depois de reagir/responder, marca feito e vai pro próximo
       },
     };
   }
@@ -211,7 +268,10 @@
 
   // O Instagram mantém cópias ocultas (tamanho 0) de mensagens no DOM; só as visíveis contam.
   const isShown = (el) => el.getClientRects().length > 0 && el.getBoundingClientRect().height > 0;
-  const visibleMessages = (root = document) => [...root.querySelectorAll(SEL.message)].filter(isShown);
+  // elementos da cópia estática da página (véu de carregamento) nunca contam como reais
+  const inSnap = (el) => !!(el && el.closest && el.closest('#iba-snap'));
+  const realOnes = (selector, root = document) => [...root.querySelectorAll(selector)].filter((el) => !inSnap(el));
+  const visibleMessages = (root = document) => realOnes(SEL.message, root).filter(isShown);
 
   // id da mensagem renderizada num <article>
   function msgIdOfEl(el) {
@@ -280,6 +340,8 @@
       app.partnerName = (s && s.name) || (ud && (ud.full_name || ud.username)) || '';
     }
     const index = new Map(nodes.map((n, i) => [msgIdOf(n), i]));
+    // usado pela trava do envio real no teste: qualquer mensagem da outra pessoa (ou "me" desconhecido) = conversa real
+    app.threadHasOther = !me || nodes.some((n) => String(n.sender_fbid) !== me);
     return { src, nodes, index, hasMore, me, oldestTs: nodes.length ? +nodes[0].timestamp_ms : Infinity };
   }
 
@@ -310,9 +372,9 @@
       if (/STORY/.test(ct) || /story/i.test(eyebrow) || (u && /\/stories\//.test(u.pathname))) return { kind: 'story', author };
       if (u) {
         if (!/(^|\.)instagram\.com$/i.test(u.hostname)) return { kind: 'link', author: u.hostname.replace(/^www\./, '') };
-        const seg = u.pathname.split('/').filter(Boolean)[0] || '';
-        if (seg === 'reel' || seg === 'reels') return { kind: 'reel', author };
-        if (seg === 'p' || seg === 'tv') return { kind: 'post', author };
+        const [seg = '', code = ''] = u.pathname.split('/').filter(Boolean);
+        if (seg === 'reel' || seg === 'reels') return { kind: 'reel', author, code };
+        if (seg === 'p' || seg === 'tv') return { kind: 'post', author, code };
         return { kind: 'outro', author: author || seg };
       }
       if (/Portrait/.test(xt)) return { kind: 'reel', author };
@@ -348,7 +410,8 @@
     for (const key of ['reactions', 'msg_reactions']) {
       for (const r of derefAll(src, m, key)) {
         const sender = r.sender_fbid != null ? String(r.sender_fbid) : String((r.sender && r.sender.__ref) || '');
-        if (sender === me || sender.endsWith(':' + me)) return r.reaction || '❤';
+        // só valores que são emoji (o Instagram às vezes tem registros intermediários com outro formato)
+        if ((sender === me || sender.endsWith(':' + me)) && r.reaction && /[^\x00-\x7F]/.test(r.reaction)) return r.reaction;
       }
     }
     return '';
@@ -364,9 +427,12 @@
       unav: !!cl.unav,
       note: cl.note || '',
       text: cl.text ? String(cl.text).slice(0, 200) : '',
+      code: cl.code || '', // código do post/reel (/p/<code>/), pra reconhecer o item no visualizador
       att: [],
       mids: [id],
       handled: '',
+      react: '', // minha reação na mensagem principal
+      replies: [], // textos das minhas respostas ('' = resposta sem texto)
     };
   }
 
@@ -385,8 +451,16 @@
       if (!id || !ts) continue;
       const cl = classify(src, m);
       if (cl.kind === 'system') continue;
-      if (me && String(m.sender_fbid) === me) {
-        open = null; // resposta minha no meio fecha o grupo
+      const mine = me && String(m.sender_fbid) === me;
+      // resposta minha a uma mensagem de um item: guarda o texto no item (aparece no cartão com ↩)
+      const repliedItem = mine && m.replied_to_message_id && byMsg.get(m.replied_to_message_id);
+      if (repliedItem) {
+        repliedItem.replies.push(cl.kind === 'texto' || cl.text ? String(cl.text || '').slice(0, 200) : '');
+        open = null;
+        continue;
+      }
+      if (mine && !TEST_MINE) {
+        open = null; // mensagem minha no meio fecha o grupo
         continue;
       }
       let item;
@@ -413,6 +487,7 @@
       }
       byMsg.set(id, item);
       const r = me ? myReaction(src, m, me) : '';
+      if (r && id === item.id) item.react = r; // reação minha na mensagem principal (a barra de reações age nela)
       if (r) item.handled = `Você reagiu ${r}`;
       else if (replied.has(id) && !item.handled) item.handled = 'Você respondeu';
     }
@@ -474,6 +549,16 @@
     loading: null,
     cancelLoad: false,
     located: null,
+    test: TEST_N, // > 0 = modo de teste nesta aba
+    replyArmed: null, // {id, at}: "Responder sem pular" aguardando o envio
+    viewerActive: false, // visualizador do Instagram aberto sobre a conversa
+    viewerFlag: false, // o visualizador foi aberto pelo script
+    viewerItemId: null,
+    viewerBusy: false,
+    viewerPendingUntil: 0, // URL de visualizador já mudou, modal ainda abrindo
+    busyEl: null, // véu de carregamento do visualizador
+    busyLabel: null,
+    fastTimer: 0,
     jumpToken: 0,
     userScrolledAt: 0,
     sc: null,
@@ -485,6 +570,8 @@
     lastSig: '',
   };
   window.__IBA = app; // para depuração no console
+  // a seção "Opções" sempre começa recolhida (dá pra abrir; só não é lembrado entre carregamentos)
+  app.prefs.open = Object.assign({ filters: false }, app.prefs.open, { options: false });
 
   const saveState = () => app.pathId && app.st && storage.set('state:' + app.pathId, app.st);
   let saveItemsTimer = 0;
@@ -526,7 +613,8 @@
    * ROLAGEM, CARREGAMENTO DO HISTÓRICO E PULO
    * ===================================================================== */
   function scroller() {
-    if (app.sc && app.sc.isConnected) return app.sc;
+    // o Instagram troca o contêiner de rolagem (ex.: ao entrar no modo "Responder") e deixa o antigo oculto
+    if (app.sc && app.sc.isConnected && app.sc.clientHeight > 0) return app.sc;
     app.sc = null;
     for (const a of visibleMessages().slice(0, 3)) {
       for (let el = a.parentElement; el && el !== document.body; el = el.parentElement) {
@@ -651,10 +739,16 @@
   // rolagem feita pelo usuário cancela o "segurar posição"
   for (const type of ['wheel', 'touchmove']) window.addEventListener(type, () => (app.userScrolledAt = Date.now()), { passive: true, capture: true });
 
-  // Pulo instantâneo até um item (carrega histórico se precisar).
-  async function jumpTo(item, flash = true) {
+  // Pulo instantâneo até um item, ou até qualquer mensagem ({id, ts}); carrega histórico se precisar.
+  // track = false: não mexe no aviso "não encontrei o item atual" (pulo até mensagem avulsa).
+  async function jumpTo(item, flash = true, track = true) {
     if (!item) return false;
     const token = ++app.jumpToken;
+    const finish = (ok) => {
+      if (track) app.located = ok;
+      render();
+      return ok;
+    };
     let t = readThread();
     if (!t) return false;
     let idx = t.index.get(item.id);
@@ -664,11 +758,7 @@
       t = readThread();
       idx = t && t.index.get(item.id);
     }
-    if (idx == null) {
-      app.located = false;
-      render();
-      return false;
-    }
+    if (idx == null) return finish(false);
     for (let attempt = 0; attempt < 12; attempt++) {
       if (token !== app.jumpToken) return false;
       const sc = scroller();
@@ -688,9 +778,7 @@
           el2.setAttribute('data-iba-flash', '');
           setTimeout(() => el2.removeAttribute('data-iba-flash'), 1300);
         }
-        app.located = true;
-        render();
-        return true;
+        return finish(true);
       }
       const row = estimateRow(sc, t, idx);
       if (row) {
@@ -704,9 +792,7 @@
       t = readThread() || t;
       idx = t.index.get(item.id) ?? idx;
     }
-    app.located = false;
-    render();
-    return false;
+    return finish(false);
   }
 
   /* =====================================================================
@@ -716,17 +802,25 @@
     const sc = scroller();
     if (!sc) return;
     const want = new Map();
+    let done = false; // item atual marcado como feito: destaque verde em vez de amarelo
     if (app.view === 'preview' && app.previewItem) {
       app.previewItem.mids.forEach((m) => want.set(m, 'start'));
     } else if (app.view === 'main' && app.st && app.st.startConfirmed) {
       const cur = currentItem();
-      if (cur) cur.mids.forEach((m, i) => want.set(m, i === 0 ? 'current' : 'attached'));
+      if (cur) {
+        cur.mids.forEach((m, i) => want.set(m, i === 0 ? 'current' : 'attached'));
+        done = isDone(cur);
+      }
     }
     for (const a of sc.querySelectorAll(SEL.message)) {
       const k = want.size ? want.get(msgIdOfEl(a)) : undefined;
       if (k) {
         if (a.getAttribute('data-iba-hl') !== k) a.setAttribute('data-iba-hl', k);
-      } else if (a.hasAttribute('data-iba-hl')) a.removeAttribute('data-iba-hl');
+        if (done !== a.hasAttribute('data-iba-done')) a.toggleAttribute('data-iba-done', done);
+      } else {
+        if (a.hasAttribute('data-iba-hl')) a.removeAttribute('data-iba-hl');
+        if (a.hasAttribute('data-iba-done')) a.removeAttribute('data-iba-done');
+      }
     }
   }
   let hlScheduled = false;
@@ -736,6 +830,7 @@
     setTimeout(() => {
       hlScheduled = false;
       ensureHighlight();
+      ensureHoverButtons();
     }, 120);
   };
   let observedSc = null;
@@ -766,48 +861,57 @@
     for (let j = i + 1; j < q.length; j++) if (!isDone(q[j])) return q[j];
     return null;
   }
-  function actDone() {
+  // Leva a um item, onde quer que o usuário esteja: na conversa pula até ele; no visualizador, reabre nele.
+  // Todas as ações abaixo servem aos dois painéis por meio desta função.
+  function showItem(item) {
+    if (!item) return;
+    app.st.currentId = item.id;
+    if (app.viewerActive) viewerGo(item);
+    else go(item);
+  }
+  // Atualiza a tela depois de mudar o estado do item atual sem trocar de item.
+  function refreshCurrent() {
+    saveState();
+    render();
+    ensureHighlight();
+  }
+  // Feito: marca como feito e vai pro próximo pendente (no fim da fila, volta aos que foram pulados).
+  // No visualizador, com texto no campo de resposta, envia a resposta antes (e só avança se enviou).
+  async function actDone() {
     const q = queue();
     const cur = currentItem(q);
     if (!cur) return;
+    if (app.viewerActive && !isDone(cur) && normText(app.viewerDraft)) {
+      const r = await viewerAct('reply', app.viewerDraft, { forceAdvance: true });
+      if (r) app.viewerDraft = '';
+      render();
+      return;
+    }
     if (!isDone(cur)) {
       pushUndo(cur.id);
       app.st.manual[cur.id] = 'd';
     }
-    const i = q.indexOf(cur);
-    const nx = nextPendingAfter(q, i);
-    if (nx) app.st.currentId = nx.id;
-    else {
-      const first = q.find((x) => !isDone(x));
-      if (first) {
-        app.st.currentId = first.id;
-        setStatus('Fim da fila. Voltando aos itens que você pulou.', null, 4000);
-      } else setStatus('🎉 Tudo em dia!', null, 4000);
+    let target = nextPendingAfter(q, q.indexOf(cur));
+    if (!target) {
+      target = q.find((x) => !isDone(x));
+      setStatus(target ? 'Fim da fila. Voltando aos itens que você pulou.' : '🎉 Tudo em dia!', null, 4000);
     }
-    go();
+    if (target) showItem(target);
+    else refreshCurrent();
   }
   function actNext() {
     const q = queue();
     const cur = currentItem(q);
     if (!cur) return;
-    const nx = nextPendingAfter(q, q.indexOf(cur));
-    if (!nx) {
-      setStatus('Não há pendentes depois deste.', null, 3000);
-      return;
-    }
-    app.st.currentId = nx.id;
-    go();
+    const target = nextPendingAfter(q, q.indexOf(cur));
+    if (target) showItem(target);
+    else setStatus('Não há pendentes depois deste.', null, 3000);
   }
   function actPrev() {
     const q = queue();
-    const cur = currentItem(q);
-    const i = q.indexOf(cur);
-    if (i <= 0) {
-      setStatus('Este é o primeiro item da fila.', null, 3000);
-      return;
-    }
-    app.st.currentId = q[i - 1].id;
-    go();
+    const i = q.indexOf(currentItem(q));
+    if (i > 0) showItem(q[i - 1]);
+    else setStatus('Este é o primeiro item da fila.', null, 3000);
   }
   function actUndo() {
     const u = app.st.undo.pop();
@@ -817,28 +921,754 @@
     }
     if (u.prev == null) delete app.st.manual[u.id];
     else app.st.manual[u.id] = u.prev;
-    app.st.currentId = u.id;
     const it = app.items.get(u.id);
     if (it && !eligible(it)) setStatus('O item desfeito está oculto pelos filtros.', null, 4000);
-    go();
+    // no visualizador, desfazer no próprio item não precisa reabrir
+    if (app.viewerActive && u.id === app.st.currentId) refreshCurrent();
+    else showItem(it || currentItem());
   }
+  // Alterna feito/pendente sem sair do item (o "↶ Desmarcar" do botão verde).
   function actToggle() {
     const cur = currentItem();
     if (!cur) return;
     pushUndo(cur.id);
     app.st.manual[cur.id] = isDone(cur) ? 'p' : 'd';
-    saveState();
-    render();
+    refreshCurrent();
   }
   function actCenter() {
     jumpTo(currentItem());
   }
   function actFirstPending() {
     const q = queue();
-    const first = q.find((x) => !isDone(x));
-    if (first) {
-      app.st.currentId = first.id;
-      go();
+    showItem(q.find((x) => !isDone(x)));
+  }
+
+  /* =====================================================================
+   * INTERAÇÃO COM A CONVERSA
+   * Tudo aqui só roda quando o usuário clica num botão do painel ou aperta um atalho.
+   * No modo de teste, enviar e reagir são "ensaio": o script faz tudo menos o clique final.
+   * ===================================================================== */
+  const visible = (el) => el && el.isConnected && isShown(el);
+  const outsideDialog = (el) => !el.closest(SEL.dialog);
+  const composerBox = () => realOnes(SEL.composer).find((e) => visible(e) && outsideDialog(e) && !e.closest('#iba-root')) || null;
+  const normText = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+  // Ensaio (não faz o clique final de enviar/reagir): sempre no modo de teste, exceto com ?iba_mine=1
+  // numa conversa sem nenhuma mensagem da outra pessoa (conversa com uma conta própria).
+  const liveTest = () => !!(TEST_N && TEST_MINE && app.threadHasOther === false);
+  const dryRun = () => !!TEST_N && !liveTest();
+  function testBadge() {
+    if (!TEST_N) return '';
+    const live = liveTest();
+    return h(
+      'span',
+      {
+        class: 'iba-test' + (live ? ' live' : ''),
+        title: live
+          ? 'Teste AO VIVO: conversa sem mensagens da outra pessoa, então enviar e reagir são de verdade.'
+          : `Modo de teste (últimos ${TEST_N} itens, progresso separado; enviar e reagir são só ensaio). Sai com ?iba_test=off`,
+      },
+      live ? 'TESTE AO VIVO' : 'TESTE'
+    );
+  }
+
+  // Garante que a mensagem do item esteja renderizada (pulando até ela se preciso).
+  async function ensureRendered(item) {
+    let sc = scroller();
+    let el = sc && findRendered(sc, item.id);
+    if (el) return el;
+    await jumpTo(item, false);
+    sc = scroller();
+    return (sc && findRendered(sc, item.id)) || null;
+  }
+  // Botão de ação (Responder/Reagir) da mensagem: fica num ancestral próximo do <article>.
+  function messageAction(article, selector) {
+    let node = article;
+    for (let i = 0; i < 8 && node; i++, node = node.parentElement) {
+      const b = node.querySelector(selector);
+      if (b) return b;
+    }
+    return null;
+  }
+  // Apaga o texto da caixa de mensagem. O editor do Instagram (Lexical) ignora execCommand('delete')
+  // em alguns estados, mas respeita um beforeinput de apagar com tudo selecionado.
+  async function clearComposer(box) {
+    for (let i = 0; i < 3 && box && normText(box.innerText); i++) {
+      box.focus();
+      const sel = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(box);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      box.dispatchEvent(new InputEvent('beforeinput', { inputType: 'deleteContentBackward', bubbles: true, cancelable: true }));
+      await sleep(150);
+      box = composerBox() || box;
+      if (normText(box.innerText)) {
+        document.execCommand('delete');
+        await sleep(150);
+        box = composerBox() || box;
+      }
+    }
+    return !normText(box && box.innerText);
+  }
+  async function cancelReplyMode() {
+    const c = realOnes(SEL.cancelReply)[0];
+    if (c) c.click();
+    await sleep(150);
+  }
+
+  /* ---------- Responder sem pular (botão no hover da mensagem e tecla R) ---------- */
+  // target: {id, ts} de qualquer mensagem (um item da fila também serve)
+  async function replyWithoutJump(target, el) {
+    el = el && el.isConnected ? el : await ensureRendered(target);
+    const btn = el && messageAction(el, SEL.replyBtn);
+    if (!btn) {
+      setStatus('Não achei o botão Responder desta mensagem.', null, 4000);
+      return;
+    }
+    btn.click(); // abre a resposta nativa do Instagram (que joga a conversa pro fim)
+    app.replyArmed = { target: { id: target.id, ts: target.ts }, at: Date.now() };
+    await sleep(120);
+    await jumpTo(target, false, false); // volta pra mensagem
+    const box = composerBox();
+    if (box) box.focus();
+    setStatus('Respondendo. Enter envia e a conversa volta pra cá.', null, 5000);
+  }
+  async function actReply() {
+    const cur = currentItem();
+    if (cur) await replyWithoutJump(cur);
+  }
+  // Clique no botão injetado no hover de uma mensagem.
+  function replyFromHover(article) {
+    const id = msgIdOfEl(article);
+    if (!id) return;
+    const src = relaySource();
+    const rec = src && src.get(RELAY.messagePrefix + id);
+    const it = app.msgToItem.get(id);
+    // se a mensagem é (ou acompanha) um item da fila, ele vira o item atual
+    if (it && app.st && app.st.startConfirmed && queue().includes(it) && app.st.currentId !== it.id) {
+      app.st.currentId = it.id;
+      saveState();
+      render();
+      ensureHighlight();
+    }
+    replyWithoutJump({ id, ts: rec ? +rec.timestamp_ms : it ? it.ts : Date.now() }, article);
+  }
+
+  // Injeta o "Responder sem pular" ao lado do Responder nativo, no grupo de ações do hover.
+  // É um clone do botão do Instagram (mesmo tamanho/ícone) com um ponto amarelo.
+  function ensureHoverButtons() {
+    if (!app.pathId) return;
+    const sc = scroller();
+    if (!sc) return;
+    for (const art of visibleMessages(sc)) {
+      let group = null;
+      for (let n = art, i = 0; n && i < 8 && !group; i++, n = n.parentElement) group = n.querySelector(SEL.actionsGroup);
+      if (!group || group.querySelector('[data-iba-reply]')) continue;
+      const native = group.querySelector(SEL.replyBtn);
+      if (!native) continue;
+      // o "invólucro" do botão nativo é o filho direto da faixa de botões
+      let wrap = native;
+      while (wrap.parentElement && wrap.parentElement.parentElement !== group) wrap = wrap.parentElement;
+      if (!wrap.parentElement) continue;
+      const clone = wrap.cloneNode(true);
+      clone.setAttribute('data-iba-reply', '');
+      clone.removeAttribute('aria-describedby');
+      for (const el of clone.querySelectorAll('[id], [aria-describedby]')) {
+        el.removeAttribute('id');
+        el.removeAttribute('aria-describedby');
+      }
+      const label = 'Responder sem pular (Backlog)';
+      const btn = clone.querySelector('[role="button"]') || clone;
+      btn.setAttribute('aria-label', label);
+      btn.classList.add('iba-rsp');
+      for (const s of clone.querySelectorAll('svg')) s.setAttribute('aria-label', label);
+      // sem <title>/title: o tooltip é o balão no estilo do Instagram (hoverTip), não o do navegador
+      for (const tt of clone.querySelectorAll('title')) tt.remove();
+      btn.addEventListener('mouseenter', () => showHoverTip(btn, 'Responder sem pular\n(Backlog)'));
+      btn.addEventListener('mouseleave', hideHoverTip);
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        hideHoverTip();
+        replyFromHover(art.isConnected ? art : msgArticleNear(clone));
+      });
+      btn.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          e.stopPropagation();
+          replyFromHover(art.isConnected ? art : msgArticleNear(clone));
+        }
+      });
+      wrap.parentElement.insertBefore(clone, wrap.nextSibling);
+    }
+  }
+  // Balão de dica igual ao dos botões nativos (Reagir/Responder/Mais): escuro, cantos de 8 px, seta curva,
+  // centralizado sob o botão (ou acima, se não couber embaixo). Medidas copiadas do tooltip do Instagram.
+  let hoverTipTimer = 0;
+  function showHoverTip(anchor, text) {
+    hideHoverTip();
+    hoverTipTimer = setTimeout(() => {
+      if (!anchor.isConnected) return;
+      const tip = h('div', { id: 'iba-tip', role: 'tooltip' }, h('div', { class: 'iba-tip-arrow' }), text);
+      document.body.appendChild(tip);
+      const a = anchor.getBoundingClientRect();
+      const th = tip.getBoundingClientRect().height;
+      const gap = 21; // distância do botão ao balão, igual à do Instagram
+      const below = a.bottom + gap + th <= window.innerHeight - 8;
+      tip.classList.toggle('above', !below);
+      tip.style.left = `${a.left + a.width / 2}px`;
+      tip.style.top = `${below ? a.bottom + gap : a.top - gap - th}px`;
+    }, 120);
+  }
+  function hideHoverTip() {
+    clearTimeout(hoverTipTimer);
+    document.getElementById('iba-tip')?.remove();
+  }
+
+  // O <article> da mensagem dona de um grupo de ações (o React pode ter trocado o nó).
+  function msgArticleNear(node) {
+    for (let n = node; n; n = n.parentElement) {
+      const a = n.querySelector && n.querySelector(SEL.message);
+      if (a) return a;
+    }
+    return null;
+  }
+
+  // Depois que o usuário envia (Enter ou botão Enviar), volta pra mensagem respondida com
+  // "Responder sem pular", ou pro item atual se ele estava na tela ("Voltar ao item depois de enviar").
+  function onUserSend() {
+    if (!app.pathId) return;
+    const armed = app.replyArmed && Date.now() - app.replyArmed.at < 30 * 60 * 1000 ? app.replyArmed : null;
+    let target = armed ? armed.target : null;
+    if (!target) {
+      if (!app.st || !app.st.startConfirmed || !app.st.settings.holdOnSend) return;
+      const cur = currentItem();
+      const sc = scroller();
+      const el = cur && sc && findRendered(sc, cur.id);
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      const s = sc.getBoundingClientRect();
+      if (!(r.bottom > s.top && r.top < s.bottom)) return; // o item não estava na tela
+      target = cur;
+    }
+    app.replyArmed = null;
+    const isCurrent = app.st && target.id === app.st.currentId;
+    setTimeout(async () => {
+      await jumpTo(target, false, isCurrent);
+      if (armed && !app.viewerActive) {
+        const box = composerBox();
+        if (box && document.activeElement === box) box.blur(); // libera os atalhos (F etc.)
+      }
+    }, 250);
+  }
+  window.addEventListener(
+    'keydown',
+    (e) => {
+      if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
+      const t = e.target;
+      if (t && t.closest && t.closest(SEL.composer) && outsideDialog(t) && !t.closest('#iba-root')) onUserSend();
+    },
+    true
+  );
+  window.addEventListener(
+    'click',
+    (e) => {
+      const b = e.target && e.target.closest && e.target.closest(SEL.sendBtn);
+      if (b && outsideDialog(b)) onUserSend();
+    },
+    true
+  );
+
+  // Espera a confirmação no store: uma resposta minha a este item, ou uma reação minha nele.
+  async function waitHandled(item, kind, sinceTs, timeoutMs = 6000) {
+    const t0 = Date.now();
+    while (Date.now() - t0 < timeoutMs) {
+      await sleep(250);
+      const t = readThread();
+      if (!t || !t.me) continue;
+      if (kind === 'reply') {
+        if (t.nodes.some((n) => String(n.sender_fbid) === t.me && +n.timestamp_ms >= sinceTs - 2000 && item.mids.includes(n.replied_to_message_id))) return true;
+      } else {
+        const m = t.nodes[t.index.get(item.id)];
+        if (m && myReaction(t.src, m, t.me)) return true;
+      }
+    }
+    return false;
+  }
+
+  /* ---------- envio de resposta (usado pelo visualizador) ---------- */
+  // Texto em linhas (sem linhas vazias), pra comparar o que foi digitado com o que está na caixa.
+  const lineText = (s) =>
+    String(s || '')
+      .replace(/\r/g, '')
+      .split(/\n+/)
+      .map((l) => l.replace(/\s+/g, ' ').trim())
+      .filter(Boolean)
+      .join('\n');
+  async function sendReply(item, text) {
+    text = lineText(text);
+    if (!text) return false;
+    const el = await ensureRendered(item);
+    const btn = el && messageAction(el, SEL.replyBtn);
+    if (!btn) {
+      setStatus('Não achei o botão Responder desta mensagem.', null, 4000);
+      return false;
+    }
+    let box = composerBox();
+    if (box && normText(box.innerText)) {
+      setStatus('A caixa de mensagem da DM já tem um rascunho. Envie ou apague antes.', null, 6000);
+      return false;
+    }
+    btn.click();
+    await sleep(200);
+    box = composerBox();
+    if (!box) {
+      await cancelReplyMode();
+      setStatus('Não achei a caixa de mensagem.', null, 4000);
+      return false;
+    }
+    box.focus();
+    // linha a linha; entre elas, uma quebra de linha (o mesmo que Shift+Enter no Instagram)
+    text.split('\n').forEach((line, i) => {
+      if (i > 0) box.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertLineBreak', bubbles: true, cancelable: true }));
+      document.execCommand('insertText', false, line);
+    });
+    await sleep(200);
+    box = composerBox();
+    // trava de segurança: só envia se a caixa tiver exatamente o texto digitado (mesmas linhas)
+    if (!box || lineText(box.innerText) !== text) {
+      const cleared = await clearComposer(box);
+      await cancelReplyMode();
+      setStatus(cleared ? 'Algo deu errado ao montar a resposta; nada foi enviado.' : '⚠️ Nada foi enviado, mas sobrou texto na caixa de mensagem. Apague à mão.', null, 7000);
+      return false;
+    }
+    if (dryRun()) {
+      const cleared = await clearComposer(box);
+      await cancelReplyMode();
+      const lines = text.split('\n').length;
+      setStatus(
+        `🧪 Teste: resposta "${trunc(text.replace(/\n/g, ' ⏎ '), 40)}"${lines > 1 ? ` (${lines} linhas)` : ''} montada e conferida, mas não enviada.` + (cleared ? '' : ' ⚠️ Sobrou texto na caixa; apague à mão.'),
+        null,
+        6000
+      );
+      return 'dry';
+    }
+    const send = realOnes(SEL.sendBtn).find((b) => visible(b) && outsideDialog(b));
+    const sentAt = Date.now();
+    if (send) send.click();
+    else box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
+    const ok = await waitHandled(item, 'reply', sentAt);
+    setStatus(ok ? '✓ Resposta enviada.' : 'Enviei, mas ainda não vi a resposta chegar na conversa. Confira.', null, 4000);
+    return ok;
+  }
+
+  /* ---------- reação (usada pelo visualizador e pelas teclas 1–6) ---------- */
+  // Emoji sem o seletor de variação (o Instagram guarda "❤" e o seletor mostra "❤️").
+  const emojiKey = (e) => String(e || '').replace(/️/g, '').trim();
+  // add: ainda não reagi · remove: clicar na reação que já é minha · swap: trocar por outra
+  // Decide pelo que a barra do painel está mostrando (a reação destacada), pra o resultado sempre bater
+  // com o que o usuário vê; sem barra na tela, usa o dado do item.
+  function reactionMode(item, emoji) {
+    const bar = document.querySelector('#iba-root .iba-rx');
+    const current = bar ? (bar.querySelector('.iba-rx-b.on') || {}).textContent || '' : item.react || '';
+    return !current ? 'add' : emojiKey(current) === emojiKey(emoji) ? 'remove' : 'swap';
+  }
+  // Espera o store refletir a reação: expected = emoji (add/swap) ou '' (remove).
+  async function waitReaction(item, expected, timeoutMs = 6000) {
+    const t0 = Date.now();
+    while (Date.now() - t0 < timeoutMs) {
+      await sleep(250);
+      const t = readThread();
+      if (!t || !t.me) continue;
+      const m = t.nodes[t.index.get(item.id)];
+      if (m && emojiKey(myReaction(t.src, m, t.me)) === emojiKey(expected)) return true;
+    }
+    return false;
+  }
+  async function sendReaction(item, emoji, mode = reactionMode(item, emoji)) {
+    const el = await ensureRendered(item);
+    const btn = el && messageAction(el, SEL.reactBtn);
+    if (!btn) {
+      setStatus('Não achei o botão de reação desta mensagem.', null, 4000);
+      return false;
+    }
+    btn.click();
+    let option = null;
+    for (let i = 0; i < 20 && !option; i++) {
+      await sleep(100);
+      for (const d of realOnes(SEL.dialog)) {
+        option = [...d.querySelectorAll('[role="button"]')].find((b) => emojiKey(b.innerText) === emojiKey(emoji));
+        if (option) break;
+      }
+    }
+    if (!option) {
+      setStatus('O seletor de reações não abriu.', null, 4000);
+      return false;
+    }
+    const verb = mode === 'remove' ? `remover ${emoji}` : mode === 'swap' ? `trocar pra ${emoji}` : `reagir ${emoji}`;
+    if (dryRun()) {
+      btn.click(); // fecha o seletor
+      setStatus(`🧪 Teste: pra ${verb}, a opção foi encontrada no seletor, mas não clicada.`, null, 5000);
+      return 'dry';
+    }
+    // escolher o mesmo emoji de novo remove a reação; outro emoji troca
+    option.click();
+    const ok = await waitReaction(item, mode === 'remove' ? '' : emoji);
+    const done = mode === 'remove' ? 'Reação removida' : mode === 'swap' ? `Trocou pra ${emoji}` : `Reagiu ${emoji}`;
+    setStatus(ok ? `✓ ${done}` : `Tentei ${verb}, mas ainda não vi isso na conversa. Confira.`, null, 3500);
+    return ok;
+  }
+
+  /* ---------- visualizador (O, e navegação dentro dele) ---------- */
+  const canOpen = (it) => ['reel', 'post', 'foto', 'video'].includes(it.type) && !it.unav;
+  const viewerDialog = () => realOnes(SEL.dialog).find((d) => visible(d) && d.querySelector('video, img') && d.getBoundingClientRect().width > 400) || null;
+  function isViewerOpen() {
+    const viewerUrl = SEL.viewerPath.test(location.pathname);
+    // a URL muda ~70 ms depois do clique e o modal só aparece ~700 ms depois: nesse intervalo o
+    // visualizador já conta como aberto, pra o painel trocar na hora (desiste depois de 3 s sem modal)
+    if (viewerUrl && app.viewerPendingUntil > Date.now() && realOnes(SEL.message).length) return true;
+    if (!viewerDialog()) return false;
+    return viewerUrl || !!app.viewerFlag;
+  }
+  async function openViewer(item) {
+    if (!canOpen(item)) {
+      setStatus('Este item não abre no visualizador.', null, 3500);
+      return false;
+    }
+    const el = await ensureRendered(item);
+    if (!el) return false;
+    // a mídia é o maior botão dentro da mensagem (o link pequeno é o @autor, que abre o perfil)
+    const media = [...el.querySelectorAll('[role="button"]')].filter((b) => b.getBoundingClientRect().height > 80).sort((a, b) => b.getBoundingClientRect().height - a.getBoundingClientRect().height)[0];
+    if (!media) {
+      setStatus('Não achei a mídia desta mensagem.', null, 3500);
+      return false;
+    }
+    app.viewerFlag = true;
+    app.viewerItemId = item.id;
+    media.click();
+    for (let i = 0; i < 30; i++) {
+      await sleep(100);
+      if (viewerDialog()) return true;
+    }
+    app.viewerFlag = false;
+    setStatus('O visualizador não abriu.', null, 3500);
+    return false;
+  }
+  async function closeViewer() {
+    const d = viewerDialog();
+    if (!d) return true;
+    const x = realOnes(SEL.viewerClose).find(visible);
+    const target = x && (x.closest('[role="button"], button') || x);
+    if (target) target.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    for (let i = 0; i < 25; i++) {
+      await sleep(80);
+      if (!viewerDialog()) break;
+    }
+    app.viewerFlag = false;
+    return !viewerDialog();
+  }
+  /* ---------- véu de carregamento do visualizador ----------
+   * Enquanto o script fecha o modal, age na DM e reabre, cobre a tela com um véu escuro que mantém
+   * o quadro atual da mídia congelado no lugar (num <canvas>), com um indicador por cima. */
+  function largestMedia(container) {
+    let best = null;
+    let area = 0;
+    for (const m of container.querySelectorAll('video, img')) {
+      const r = m.getBoundingClientRect();
+      if (r.width * r.height > area) (area = r.width * r.height), (best = m);
+    }
+    return best;
+  }
+  // O "cartão" do visualizador: primeiro ancestral da mídia bem mais largo que ela (inclui os comentários).
+  function findCard(dialog) {
+    const media = largestMedia(dialog);
+    if (!media) return { media: null, card: null };
+    const mr = media.getBoundingClientRect();
+    for (let n = media.parentElement; n && n !== dialog; n = n.parentElement) {
+      const r = n.getBoundingClientRect();
+      if (r.width >= mr.width + 150 && r.height <= window.innerHeight + 2) return { media, card: n };
+    }
+    return { media, card: null };
+  }
+  // Retângulo visível do cartão: o contêiner pode ser mais largo que as colunas (centralizadas com
+  // espaço vazio), então é a união dos filhos.
+  function cardRect(dialog) {
+    const { media, card } = findCard(dialog);
+    if (!card) return media ? media.getBoundingClientRect() : null;
+    let l = Infinity;
+    let t = Infinity;
+    let r = -Infinity;
+    let b = -Infinity;
+    for (const ch of card.children) {
+      const rr = ch.getBoundingClientRect();
+      if (!rr.width || !rr.height) continue;
+      l = Math.min(l, rr.left);
+      t = Math.min(t, rr.top);
+      r = Math.max(r, rr.right);
+      b = Math.max(b, rr.bottom);
+    }
+    return isFinite(l) ? { left: l, top: t, width: r - l, height: b - t } : card.getBoundingClientRect();
+  }
+  // "Print" da página feito com DOM: copia os elementos do body no estado atual (rolagens incluídas),
+  // com os vídeos trocados pelo quadro atual. Fica idêntico à tela e cobre tudo enquanto o script age.
+  const SNAP_SKIP = /^(SCRIPT|STYLE|LINK|NOSCRIPT|TEMPLATE|IFRAME|AUDIO|OBJECT|EMBED)$/;
+  function snapshotPage() {
+    const ours = (el) => el.id === 'iba-root' || el.id === 'iba-busy' || el.id === 'iba-style';
+    const pathOf = (el) => {
+      const p = [];
+      for (let n = el; n && n !== document.body; n = n.parentElement) p.unshift(Array.prototype.indexOf.call(n.parentElement.children, n));
+      return p;
+    };
+    const scrolled = [];
+    for (const el of document.body.querySelectorAll('*')) {
+      if ((el.scrollTop || el.scrollLeft) && !el.closest('#iba-root, #iba-busy')) scrolled.push({ path: pathOf(el), top: el.scrollTop, left: el.scrollLeft });
+    }
+    const videos = [...document.body.querySelectorAll('video')].filter((v) => !v.closest('#iba-root, #iba-busy'));
+    const snap = h('div', { id: 'iba-snap', 'aria-hidden': 'true' });
+    snap.inert = true;
+    // placeholders mantêm os índices dos filhos, usados pra reaplicar as rolagens
+    for (const ch of document.body.children) snap.appendChild(ours(ch) || SNAP_SKIP.test(ch.tagName) ? document.createElement('i') : ch.cloneNode(true));
+    const copies = [...snap.querySelectorAll('video')];
+    videos.forEach((v, i) => {
+      const copy = copies[i];
+      if (!copy) return;
+      const f = isShown(v) && frozenFrame(v, false);
+      if (f) {
+        f.canvas.className = copy.className;
+        f.canvas.style.cssText = copy.style.cssText + `;width:${f.rect.width}px;height:${f.rect.height}px;display:block`;
+        copy.replaceWith(f.canvas);
+      } else copy.replaceWith(document.createElement('i'));
+    });
+    for (const el of snap.querySelectorAll('script, iframe, audio, object, embed')) el.replaceWith(document.createElement('i'));
+    for (const el of snap.querySelectorAll('[id]')) el.removeAttribute('id');
+    snap.style.background = getComputedStyle(document.body).backgroundColor || getComputedStyle(document.documentElement).backgroundColor;
+    return {
+      snap,
+      restoreScroll() {
+        for (const s of scrolled) {
+          let n = snap;
+          for (const i of s.path) n = n && n.children[i];
+          if (n) {
+            n.scrollTop = s.top;
+            n.scrollLeft = s.left;
+          }
+        }
+      },
+    };
+  }
+  // Cópia estática só do cartão (alternativa se a cópia da página falhar).
+  function frozenCard(dialog) {
+    const { media, card } = findCard(dialog);
+    if (!media) return null;
+    if (!card) {
+      const f = frozenFrame(media);
+      return f && { el: f.canvas, rect: f.rect };
+    }
+    const cr = card.getBoundingClientRect();
+    let clone;
+    try {
+      clone = card.cloneNode(true);
+      const originals = [...card.querySelectorAll('video')];
+      const copies = [...clone.querySelectorAll('video')];
+      originals.forEach((v, i) => {
+        const copy = copies[i];
+        if (!copy) return;
+        const f = frozenFrame(v, false);
+        if (f) {
+          f.canvas.className = copy.className;
+          f.canvas.style.cssText = copy.style.cssText + `;width:${f.rect.width}px;height:${f.rect.height}px;display:block`;
+          copy.replaceWith(f.canvas);
+        } else {
+          copy.removeAttribute('src');
+          copy.removeAttribute('autoplay');
+        }
+      });
+      for (const el of clone.querySelectorAll('[id]')) el.removeAttribute('id');
+    } catch (e) {
+      return null;
+    }
+    clone.classList.add('iba-busy-card');
+    clone.style.cssText += `;position:fixed;left:${cr.left}px;top:${cr.top}px;width:${cr.width}px;height:${cr.height}px;margin:0;box-sizing:border-box;overflow:hidden;pointer-events:none`;
+    // o contêiner pode ser mais largo que as colunas (centralizadas com espaço vazio): o "quadrado"
+    // visível é a união dos filhos, e é nele que o indicador fica centralizado
+    let l = Infinity;
+    let t = Infinity;
+    let r = -Infinity;
+    let b = -Infinity;
+    for (const ch of card.children) {
+      const rr = ch.getBoundingClientRect();
+      if (!rr.width || !rr.height) continue;
+      l = Math.min(l, rr.left);
+      t = Math.min(t, rr.top);
+      r = Math.max(r, rr.right);
+      b = Math.max(b, rr.bottom);
+    }
+    const rect = isFinite(l) ? { left: l, top: t, width: r - l, height: b - t } : cr;
+    return { el: clone, rect };
+  }
+  function frozenFrame(media, positioned = true) {
+    const r = media.getBoundingClientRect();
+    const sw = media.videoWidth || media.naturalWidth;
+    const sh = media.videoHeight || media.naturalHeight;
+    if (!r.width || !r.height || !sw || !sh) return null;
+    const dpr = window.devicePixelRatio || 1;
+    const c = document.createElement('canvas');
+    c.width = Math.round(r.width * dpr);
+    c.height = Math.round(r.height * dpr);
+    // mesmo enquadramento do Instagram (object-fit: cover)
+    const scale = Math.max(r.width / sw, r.height / sh);
+    const cw = r.width / scale;
+    const ch = r.height / scale;
+    try {
+      c.getContext('2d').drawImage(media, (sw - cw) / 2, (sh - ch) / 2, cw, ch, 0, 0, c.width, c.height);
+    } catch (e) {
+      return null;
+    }
+    if (positioned) {
+      c.className = 'iba-busy-frame';
+      c.style.cssText = `left:${r.left}px;top:${r.top}px;width:${r.width}px;height:${r.height}px`;
+    }
+    return { canvas: c, rect: r };
+  }
+  function showBusy(label) {
+    hideBusy(true);
+    const ov = h('div', { id: 'iba-busy' });
+    for (const type of ['mousedown', 'mouseup', 'click', 'pointerdown', 'pointerup', 'wheel']) ov.addEventListener(type, (e) => (e.preventDefault(), e.stopPropagation()));
+    const d = viewerDialog();
+    const rect = d && cardRect(d);
+    let snapshot = null;
+    try {
+      snapshot = snapshotPage();
+    } catch (e) {
+      log('Cópia da página falhou; usando o véu escuro', e);
+    }
+    if (snapshot) {
+      // a cópia é idêntica à tela: aparece na hora, e só o cartão ganha uma sombra com o indicador
+      ov.append(snapshot.snap);
+      if (rect) ov.append(h('div', { class: 'iba-busy-shade', style: `left:${rect.left}px;top:${rect.top}px;width:${rect.width}px;height:${rect.height}px` }));
+    } else {
+      ov.classList.add('dark');
+      const frozen = d && frozenCard(d);
+      if (frozen) ov.append(frozen.el);
+    }
+    const box = h('div', { class: 'iba-busy-box' }, h('div', { class: 'iba-spin' }), h('div', { class: 'iba-busy-label' }, label || 'Um instante…'));
+    // indicador no centro do cartão
+    const cx = rect ? rect.left + rect.width / 2 : window.innerWidth / 2;
+    const cy = rect ? rect.top + rect.height / 2 : window.innerHeight / 2;
+    box.style.cssText = `left:${cx}px;top:${cy}px`;
+    ov.append(box);
+    document.body.appendChild(ov);
+    if (snapshot) snapshot.restoreScroll();
+    void ov.offsetHeight; // força o layout da cópia antes de o modal real fechar
+    app.busyEl = ov;
+    app.busyLabel = box.querySelector('.iba-busy-label');
+    if (reduceMotion() || !ov.animate) return Promise.resolve();
+    if (snapshot) {
+      // a cópia entra instantânea; só a sombra e o indicador esmaecem
+      for (const el of ov.querySelectorAll('.iba-busy-shade, .iba-busy-box')) el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 160, easing: 'ease-out' });
+      return Promise.resolve();
+    }
+    // véu escuro: só depois de opaco o modal pode fechar (senão as DMs aparecem por um instante)
+    return ov.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 90, easing: 'ease-out' }).finished.catch(() => {});
+  }
+  function setBusyLabel(text) {
+    if (app.busyLabel && app.busyLabel.isConnected) app.busyLabel.textContent = text;
+  }
+  async function hideBusy(instant) {
+    const ov = app.busyEl;
+    app.busyEl = null;
+    app.busyLabel = null;
+    if (!ov || !ov.isConnected) return;
+    if (instant || reduceMotion() || !ov.animate) {
+      ov.remove();
+      return;
+    }
+    // espera a mídia do visualizador reaberto ter imagem, pra não revelar um quadro vazio
+    const d = viewerDialog();
+    for (let i = 0; i < 15 && d; i++) {
+      const m = largestMedia(d);
+      if (m && ((m.tagName === 'VIDEO' && m.readyState >= 2) || (m.tagName === 'IMG' && m.complete && m.naturalWidth))) break;
+      await sleep(100);
+    }
+    await ov.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 220, easing: 'ease-in', fill: 'forwards' }).finished.catch(() => {});
+    ov.remove();
+  }
+
+  // Moldura de toda operação do visualizador: véu por cima, fecha o modal, faz o trabalho, tira o véu.
+  // (Clicar em qualquer coisa da DM com o modal aberto faz o Instagram fechá-lo, então ele é fechado direito antes.)
+  async function viewerTask(label, work) {
+    if (app.viewerBusy) return undefined;
+    app.viewerBusy = true;
+    await showBusy(label);
+    try {
+      await closeViewer();
+      return await work();
+    } finally {
+      app.viewerBusy = false;
+      hideBusy();
+      render();
+    }
+  }
+  // Reabre o visualizador num item; se ele não abre no visualizador, destaca na conversa.
+  async function reopenOn(item) {
+    app.st.currentId = item.id;
+    saveState();
+    if (canOpen(item)) return openViewer(item);
+    await jumpTo(item);
+    setStatus('Este item não abre no visualizador; ele está destacado na conversa.', null, 5000);
+  }
+  // Troca o item mostrado no visualizador.
+  function viewerGo(item) {
+    if (!item) return;
+    return viewerTask(item.type === 'reel' ? 'Abrindo o reel…' : 'Abrindo…', () => reopenOn(item));
+  }
+  const viewerItem = () => app.items.get(app.viewerItemId) || currentItem();
+
+  // Reagir/responder a partir do visualizador: age na DM e reabre no mesmo item, ou no próximo pendente
+  // se "Avançar sozinho" estiver ligado (ou forceAdvance, usado pelo "Enviar + Feito ▶").
+  async function viewerAct(kind, payload, opts = {}) {
+    const it = viewerItem();
+    if (!it) return false;
+    const mode = kind === 'react' ? reactionMode(it, payload) : 'reply';
+    const label = mode === 'reply' ? 'Enviando resposta…' : mode === 'remove' ? 'Removendo a reação…' : mode === 'swap' ? `Trocando pra ${payload}…` : `Reagindo ${payload}…`;
+    const r = await viewerTask(label, async () => {
+      const res = kind === 'react' ? await sendReaction(it, payload, mode) : await sendReply(it, payload);
+      // remover uma reação não conta como "tratar" o item: não avança
+      const advance = !!res && (opts.forceAdvance || app.st.settings.autoAdvance) && mode !== 'remove';
+      if (res) setBusyLabel(advance ? (res === 'dry' ? '🧪 Ensaio feito · abrindo o próximo…' : '✓ Feito · abrindo o próximo…') : res === 'dry' ? '🧪 Ensaio feito · voltando…' : '✓ Pronto · voltando…');
+      let target = it;
+      if (advance) {
+        if (res !== 'dry' && !isDone(it)) {
+          pushUndo(it.id);
+          app.st.manual[it.id] = 'd';
+        }
+        const q = queue();
+        target = nextPendingAfter(q, q.indexOf(it));
+        if (!target) setStatus('🎉 Não há mais pendentes depois deste.', null, 5000);
+      }
+      if (target) await reopenOn(target);
+      else saveState();
+      return res;
+    });
+    return r || false;
+  }
+  app.debugBusy = { show: showBusy, hide: hideBusy }; // depuração (inspecionar o véu no console)
+  const viewerReact = (emoji) => viewerAct('react', emoji);
+  const viewerReply = (text) => (normText(text) ? viewerAct('reply', text) : false);
+  async function actOpen() {
+    const cur = currentItem();
+    if (cur) await openViewer(cur);
+  }
+  // Quando o visualizador abre (pelo script ou por clique do usuário), descobre qual item é.
+  function onViewerOpened() {
+    const m = location.pathname.match(SEL.viewerPath);
+    const byCode = m && app.sorted.find((x) => x.code && x.code === m[1]);
+    if (byCode) app.viewerItemId = byCode.id;
+    else if (!app.viewerItemId) app.viewerItemId = app.st && app.st.currentId;
+    if (app.st && app.viewerItemId && app.st.currentId !== app.viewerItemId) {
+      app.st.currentId = app.viewerItemId;
+      saveState();
     }
   }
 
@@ -1013,6 +1843,25 @@
     log('Conversa', pathId, '→ thread', threadFbid, '·', app.sorted.length, 'itens indexados');
     render();
     if (app.view === 'main') resume();
+    else if (TEST_N) autoStartTest();
+  }
+
+  // Modo de teste: começa sozinho nos últimos TEST_N compartilhamentos, carregando só o necessário.
+  async function autoStartTest() {
+    app.st = normalizeState(null);
+    app.view = 'setup';
+    render();
+    const recent = () => app.sorted.filter(eligible);
+    if (recent().length < TEST_N) await loadHistory(0, `Teste: carregando os últimos ${TEST_N} itens`, () => recent().length >= TEST_N);
+    const list = recent();
+    const it = list[Math.max(0, list.length - TEST_N)];
+    if (!it) {
+      setStatus('Teste: nenhum item encontrado nesta conversa.', null, 5000);
+      return;
+    }
+    app.previewItem = it;
+    log(`Modo de teste: fila com os últimos ${list.length - list.indexOf(it)} itens`);
+    confirmStart();
   }
 
   // Ao abrir a conversa: carrega o histórico até o item atual e pula pra ele.
@@ -1036,6 +1885,23 @@
     try {
       const m = location.pathname.match(SEL.threadPath);
       const pathId = m ? m[1] : null;
+      // visualizador do Instagram aberto por cima da conversa: mostra o painel de resposta rápida
+      if (app.viewerBusy) return; // trocando de item no visualizador (fecha e reabre)
+      const viewerNow = !!(app.pathId && app.st && app.st.startConfirmed && isViewerOpen());
+      if (viewerNow !== !!app.viewerActive) {
+        app.viewerActive = viewerNow;
+        if (viewerNow) onViewerOpened();
+        else app.viewerFlag = false;
+        render();
+        if (!viewerNow) ensureHighlight();
+      }
+      if (viewerNow) {
+        if (!app.loading) refreshFrom(readThread()); // ex.: "Você respondeu/reagiu" aparece no cartão
+        render(true);
+        return;
+      }
+      // URL de post/reel com a conversa ainda montada por baixo: o modal está abrindo/fechando, espera
+      if (!pathId && app.pathId && SEL.viewerPath.test(location.pathname) && realOnes(SEL.message).length) return;
       if (!pathId) {
         if (app.view !== 'hidden') {
           app.view = 'hidden';
@@ -1076,6 +1942,7 @@
       observeScroller();
       if (!app.loading) refreshFrom(readThread());
       ensureHighlight();
+      ensureHoverButtons();
       render(true);
     } catch (e) {
       log('Erro no ciclo', e);
@@ -1087,6 +1954,38 @@
   /* =====================================================================
    * TECLADO
    * ===================================================================== */
+  // Atalhos: uma tabela só, usada pelo teclado e pelo rodapé dos dois painéis (o que aparece é o que funciona).
+  // [tecla mostrada, rótulo, ação]; ação null = só informativo (tratado à parte ou pelo próprio Instagram).
+  function focusReply() {
+    if (app.viewerInput) app.viewerInput.focus();
+  }
+  const SHORTCUTS = {
+    shared: [
+      ['F', 'feito', actDone],
+      ['N', 'pular', actNext],
+      ['P', 'anterior', actPrev],
+      ['U', 'desfazer', actUndo],
+    ],
+    dm: [
+      ['C', 'ir ao item', actCenter],
+      ['R', 'responder', actReply],
+      ['O', 'abrir', actOpen],
+      ['L', 'lista', toggleList],
+      ['H', 'recolher', toggleCollapse],
+    ],
+    viewer: [
+      ['1–6', 'reagir', null],
+      ['R', 'responder', focusReply],
+      ['Esc', 'fechar', null],
+    ],
+  };
+  const shortcutsFor = (viewer) => [...SHORTCUTS.shared, ...(viewer ? SHORTCUTS.viewer : SHORTCUTS.dm)];
+  function keysFooter(viewer) {
+    return h('div', { class: 'iba-keys' }, shortcutsFor(viewer).flatMap(([key, label]) => [h('kbd', null, key), ` ${label}  `]));
+  }
+
+  let lastKeyAt = 0;
+  let pendingShortcut = 0;
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       if (app.picking) {
@@ -1097,16 +1996,31 @@
     }
     if (app.view !== 'main' || !app.st || !app.st.startConfirmed) return;
     if (e.ctrlKey || e.altKey || e.metaKey || e.repeat) return;
+    if (document.getElementById('iba-confirm')) return; // diálogo de "sair da conversa" aberto
     const t = e.target;
     if (t && t.closest && t.closest(SEL.typing)) return;
-    const k = e.key.toLowerCase();
-    const map = { f: actDone, n: actNext, p: actPrev, u: actUndo, c: actCenter, h: toggleCollapse };
-    if (map[k]) {
-      e.preventDefault();
-      e.stopPropagation();
-      if (app.prefs.collapsed && k !== 'h') return;
-      map[k]();
+    // Proteção contra digitação fora de um campo de texto: tecla logo depois de outra é digitação,
+    // e um atalho só roda se nenhuma outra tecla vier em seguida (senão "comum" desfaria, "4" reagiria…).
+    const now = Date.now();
+    const burst = now - lastKeyAt < CONFIG.TYPING_GAP_MS;
+    if (e.key.length === 1) lastKeyAt = now;
+    if (pendingShortcut) {
+      clearTimeout(pendingShortcut);
+      pendingShortcut = 0;
     }
+    const k = e.key.toLowerCase();
+    // no visualizador, 1–6 reagem; o resto vem da tabela de atalhos do painel atual
+    const ri = app.viewerActive && k.length === 1 ? '123456'.indexOf(k) : -1;
+    let action = ri >= 0 ? () => viewerReact(QUICK_REACTIONS[ri]) : (shortcutsFor(app.viewerActive).find(([key, , fn]) => fn && key.toLowerCase() === k) || [])[2];
+    // painel recolhido: só o H (expandir) funciona
+    if (action && !app.viewerActive && app.prefs.collapsed && k !== 'h') action = null;
+    if (!action || burst) return;
+    e.preventDefault();
+    e.stopPropagation();
+    pendingShortcut = setTimeout(() => {
+      pendingShortcut = 0;
+      action();
+    }, CONFIG.SHORTCUT_DELAY_MS);
   });
 
   /* =====================================================================
@@ -1116,11 +2030,13 @@
 #iba-root{position:fixed;z-index:2147483000;font:13px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#f5f5f5;user-select:none;-webkit-font-smoothing:antialiased}
 #iba-root *{box-sizing:border-box}
 #iba-root button{font:inherit}
-.iba-panel{width:330px;background:#1c1c1e;border:1px solid #3a3a3c;border-radius:16px;box-shadow:0 12px 36px rgba(0,0,0,.5);overflow:hidden}
-.iba-head{display:flex;align-items:center;gap:6px;padding:9px 8px 9px 14px;cursor:grab;background:#242426;border-bottom:1px solid #313134}
+.iba-panel{width:330px;max-height:calc(100vh - 16px);overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#48484b transparent;background:#1c1c1e;border:1px solid #3a3a3c;border-radius:16px;box-shadow:0 12px 36px rgba(0,0,0,.5)}
+.iba-head{position:sticky;top:0;z-index:3;display:flex;align-items:center;gap:6px;padding:9px 8px 9px 14px;cursor:grab;background:#242426;border-bottom:1px solid #313134}
 .iba-head:active{cursor:grabbing}
 .iba-title{font-weight:700;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .iba-title small{font-weight:500;color:#a8a8a8}
+.iba-test.live{background:#b91c1c}
+.iba-test{background:#c2410c;color:#fff;border-radius:6px;padding:1px 6px;font-size:10px;font-weight:800;letter-spacing:.5px;margin-left:8px;vertical-align:1px}
 .iba-ib{background:none;border:0;color:#a8a8a8;cursor:pointer;font-size:15px;line-height:1;padding:5px 7px;border-radius:7px}
 .iba-ib:hover{background:#38383b;color:#fff}
 .iba-body{padding:12px 14px 6px}
@@ -1134,7 +2050,8 @@
 .iba-type{font-weight:700;font-size:15px;display:flex;gap:6px;align-items:baseline;flex-wrap:wrap}
 .iba-author{font-weight:500;color:#c7c7c7;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:200px}
 .iba-meta{color:#a8a8a8;font-size:12px;margin-top:2px}
-.iba-att{margin-top:6px;font-size:12.5px;color:#dcdcdc;user-select:text;word-break:break-word}
+.iba-att{margin-top:6px;font-size:12.5px;color:#dcdcdc;user-select:text;word-break:break-word;white-space:pre-line}
+.iba-att.iba-mine{color:#8ec8ff}
 .iba-badges{margin-top:8px;display:flex;flex-wrap:wrap;gap:4px}
 .iba-badge{display:inline-block;padding:2px 8px;border-radius:10px;font-size:11px;font-weight:600}
 .b-done{background:#1d3a13;color:#7ee05a}
@@ -1143,11 +2060,16 @@
 .b-hand{background:#10304a;color:#6cc0ff}
 .b-note{background:#3a2a4a;color:#d6b0ff}
 .iba-row{display:flex;gap:6px;margin-bottom:6px}
-.iba-btn{flex:1;background:#36363a;border:0;color:#f5f5f5;padding:9px 6px;border-radius:9px;cursor:pointer;font-weight:600;white-space:nowrap}
+.iba-btn{flex:1;min-width:0;background:#36363a;border:0;color:#f5f5f5;padding:9px 6px;border-radius:9px;cursor:pointer;font-weight:600;line-height:1.25;text-wrap:balance;overflow-wrap:anywhere}
 .iba-btn:hover:not(:disabled){background:#46464a}
 .iba-btn:disabled{opacity:.35;cursor:default}
 .iba-btn.primary{background:#0095f6;flex:1.5}
 .iba-btn.primary:hover{background:#1aa1ff}
+.iba-btn.done-btn{background:#2e7d32;flex:1.5}
+.iba-btn.done-btn .hover{display:none}
+.iba-btn.done-btn:hover:not(:disabled){background:#8a5a00;color:#ffe3a3}
+.iba-btn.done-btn:hover:not(:disabled) .is{display:none}
+.iba-btn.done-btn:hover:not(:disabled) .hover{display:inline}
 .iba-btn.ok{background:#2e7d32}
 .iba-btn.ok:hover{background:#38963c}
 .iba-btn.sm{font-weight:500;font-size:12px;padding:7px 6px}
@@ -1180,8 +2102,57 @@
 .iba-empty b{display:block;font-size:22px;margin-bottom:4px}
 .iba-warn{font-size:12px;color:#ffcf4a;margin:-4px 0 8px}
 .iba-warn a{color:#4cb5f9;cursor:pointer}
+.iba-ib.on{background:#0c3657;color:#fff}
+#iba-tip{position:fixed;z-index:2147482500;pointer-events:none;transform:translateX(-50%);background:#262626;color:#f5f5f5;border-radius:8px;padding:8.5px 12px;font:400 14px/18px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;white-space:pre;text-align:center;box-shadow:rgba(0,0,0,.098) 0 0 5px 1px}
+#iba-tip .iba-tip-arrow{position:absolute;left:calc(50% - 7.5px);top:-10px;width:15px;height:20px;background:#262626;clip-path:path("M 8 0 C 8 4 0 7.819 0 10.5 C 0 13.1815 8 17 8 21 L 8 0 Z");transform:rotate(90deg)}
+#iba-tip.above .iba-tip-arrow{top:auto;bottom:-10px;transform:rotate(-90deg)}
+.iba-rsp{position:relative;opacity:1!important}
+[data-iba-reply] [role="button"]{opacity:1!important}
+.iba-rsp::after{content:'';position:absolute;top:2px;right:2px;width:6px;height:6px;border-radius:50%;background:#ffd60a;pointer-events:none}
+.iba-viewer{width:300px}
+#iba-confirm{position:fixed;inset:0;z-index:2147483600;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;font:13px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#f5f5f5}
+#iba-confirm *{box-sizing:border-box}
+#iba-confirm .iba-confirm-box{width:360px;background:#1c1c1e;border:1px solid #3a3a3c;border-radius:16px;box-shadow:0 16px 48px rgba(0,0,0,.6);padding:18px 18px 12px}
+#iba-confirm .iba-p b{color:#f5f5f5;font-weight:600}
+#iba-confirm .iba-row{margin-top:14px}
+#iba-busy{position:fixed;inset:0;z-index:2147482990;cursor:progress}
+#iba-busy.dark{background:rgba(6,6,8,.95);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px)}
+#iba-snap{position:fixed;inset:0;overflow:hidden;pointer-events:none}
+#iba-snap,#iba-snap *{animation-delay:-60s!important;animation-play-state:paused!important;transition:none!important}
+#iba-busy .iba-busy-shade{position:fixed;background:rgba(0,0,0,.45);border-radius:4px}
+#iba-busy .iba-busy-frame{position:fixed;border-radius:6px;filter:brightness(.5) saturate(.9);box-shadow:0 0 40px rgba(0,0,0,.6)}
+#iba-busy .iba-busy-card{filter:brightness(.42) saturate(.85);border-radius:4px;box-shadow:0 0 50px rgba(0,0,0,.7)}
+#iba-busy .iba-busy-box{position:fixed;transform:translate(-50%,-50%);display:flex;flex-direction:column;align-items:center;gap:12px;color:#fff;font:600 14px/1.3 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;text-shadow:0 1px 6px rgba(0,0,0,.8);white-space:nowrap}
+#iba-busy .iba-spin{width:44px;height:44px;border-radius:50%;border:3px solid rgba(255,255,255,.22);border-top-color:#fff;animation:iba-spin .8s linear infinite}
+@keyframes iba-spin{to{transform:rotate(360deg)}}
+.iba-rx{display:flex;gap:5px;margin-bottom:8px}
+.iba-rx-b{flex:1;background:#2a2a2d;border:0;border-radius:10px;padding:6px 0;font-size:20px;line-height:1.2;cursor:pointer;transition:transform .08s}
+.iba-rx-b:hover:not(:disabled){background:#38383b;transform:scale(1.12)}
+.iba-rx-b:disabled{opacity:.4;cursor:default}
+.iba-rx-b.on{background:#0c3657;box-shadow:inset 0 0 0 2px #0095f6}
+.iba-reply{width:100%;resize:none;overflow-y:auto;line-height:1.35;min-height:34px;max-height:132px;user-select:text}
+.iba-seg{display:flex;background:#2a2a2d;border-radius:9px;padding:3px;gap:3px;margin-bottom:8px}
+.iba-seg-b{flex:1;background:none;border:0;color:#a8a8a8;border-radius:7px;padding:5px 6px;font-size:12px;font-weight:600;cursor:pointer}
+.iba-seg-b:hover{color:#fff}
+.iba-seg-b.on{background:#46464a;color:#fff}
+.iba-list{position:relative;max-height:min(50vh,440px);overflow-y:auto;margin:0 -14px 10px;border-top:1px solid #313134;border-bottom:1px solid #313134;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#48484b transparent}
+.iba-day{position:sticky;top:0;z-index:1;background:#232326;color:#9a9a9e;font-size:11px;font-weight:700;padding:5px 14px 4px;border-bottom:1px solid #2c2c2f}
+.iba-li{display:flex;align-items:center;gap:7px;padding:5px 12px 5px 11px;cursor:pointer;font-size:12.5px;border-left:3px solid transparent;white-space:nowrap}
+.iba-li:hover{background:#2a2a2d}
+.iba-li.cur{background:#3a3210;border-left-color:#ffd60a}
+.iba-li.done>:not(.iba-chk){opacity:.42}
+.iba-chk{width:17px;height:17px;flex:none;border-radius:50%;border:1.5px solid #66666b;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:800;color:transparent}
+.iba-chk:hover{border-color:#58c322;color:#58c322}
+.iba-li.done .iba-chk{background:#2e7d32;border-color:#2e7d32;color:#fff}
+.iba-li-ico{flex:none;width:18px;text-align:center}
+.iba-li-time{flex:none;color:#a8a8a8;font-variant-numeric:tabular-nums}
+.iba-li-who{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;color:#e4e4e4}
+.iba-li-extra{flex:none;font-size:11px}
+.iba-li-num{flex:none;color:#6f6f74;font-size:11px;font-variant-numeric:tabular-nums;min-width:30px;text-align:right}
 [data-iba-hl="current"]{outline:3px solid #ffd60a!important;outline-offset:2px;border-radius:16px}
 [data-iba-hl="attached"]{outline:2px dashed rgba(255,214,10,.7)!important;outline-offset:2px;border-radius:16px}
+[data-iba-hl="current"][data-iba-done]{outline-color:#58c322!important}
+[data-iba-hl="attached"][data-iba-done]{outline-color:rgba(88,195,34,.75)!important}
 [data-iba-hl="start"]{outline:3px solid #58c322!important;outline-offset:2px;border-radius:16px}
 [data-iba-flash]{animation:iba-flash 1.2s ease-out}
 @keyframes iba-flash{0%{box-shadow:0 0 0 0 rgba(255,214,10,.85)}100%{box-shadow:0 0 0 22px rgba(255,214,10,0)}}
@@ -1198,22 +2169,61 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
       document.head.appendChild(style);
       root = h('div', { id: 'iba-root' });
       root.addEventListener('keydown', (e) => e.stopPropagation());
+      // cliques no painel não podem chegar ao Instagram (o modal do visualizador fecharia com "clique fora")
+      for (const type of ['mousedown', 'mouseup', 'click', 'pointerdown', 'pointerup', 'focusin']) root.addEventListener(type, (e) => e.stopPropagation());
       document.body.appendChild(root);
     }
     return root;
   }
 
   function applyPos(root) {
-    const p = app.prefs.pos;
-    if (p && isFinite(p.left) && isFinite(p.top)) {
+    if (app.viewerActive) {
+      // no visualizador: coluna da direita, fora do modal do Instagram
+      root.style.left = root.style.bottom = 'auto';
+      root.style.right = '20px';
+      root.style.top = '64px';
+      return;
+    }
+    // posição arrastada: presa pela borda de cima (cresce pra baixo) ou de baixo (cresce pra cima),
+    // conforme anchoredPos(). A pílula do painel recolhido fica sempre no canto padrão (inferior direito).
+    const p = app.prefs.collapsed && app.view === 'main' ? null : app.prefs.pos;
+    if (p && isFinite(p.left) && (isFinite(p.bottom) || isFinite(p.top))) {
       root.style.left = Math.max(0, Math.min(window.innerWidth - 60, p.left)) + 'px';
-      root.style.top = Math.max(0, Math.min(window.innerHeight - 40, p.top)) + 'px';
-      root.style.right = root.style.bottom = 'auto';
+      root.style.right = 'auto';
+      if (isFinite(p.bottom)) {
+        root.style.bottom = Math.max(0, Math.min(window.innerHeight - 40, p.bottom)) + 'px';
+        root.style.top = 'auto';
+      } else {
+        root.style.top = Math.max(0, Math.min(window.innerHeight - 40, p.top)) + 'px';
+        root.style.bottom = 'auto';
+      }
     } else {
+      // posição padrão (e a pílula recolhida): canto inferior direito, logo acima da caixa de mensagem
       root.style.left = root.style.top = 'auto';
       root.style.right = '24px';
-      root.style.bottom = '96px';
+      root.style.bottom = Math.max(16, Math.round(window.innerHeight - bottomLimit() + 12)) + 'px';
     }
+  }
+  // Limite de baixo do painel: o topo da caixa de mensagem da DM (a "pílula" arredondada; acompanha a
+  // caixa crescendo ou a barra "Respondendo a…"). Sem caixa na tela, o rodapé da janela.
+  function bottomLimit() {
+    if (app.viewerActive) return window.innerHeight;
+    const box = composerBox();
+    if (!box) return window.innerHeight;
+    let n = box;
+    for (let i = 0; i < 8 && n; i++, n = n.parentElement) {
+      const cs = getComputedStyle(n);
+      if (parseFloat(cs.borderTopWidth) > 0 && parseFloat(cs.borderTopLeftRadius) >= 10) return n.getBoundingClientRect().top;
+    }
+    return box.getBoundingClientRect().top - 12;
+  }
+  // Borda de cima mais perto do topo da página do que a de baixo está do topo da caixa de mensagem
+  // → preso por cima (expande pra baixo); senão → preso por baixo (expande pra cima).
+  // "a" marca que a regra já foi aplicada.
+  function anchoredPos(rect, left) {
+    const topGap = rect.top;
+    const bottomGap = bottomLimit() - rect.bottom;
+    return topGap < bottomGap ? { left, top: Math.max(0, rect.top), a: 'top' } : { left, bottom: Math.max(0, window.innerHeight - rect.bottom), a: 'bottom' };
   }
   function makeDraggable(handle, root) {
     handle.addEventListener('mousedown', (e) => {
@@ -1225,16 +2235,23 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
       let moved = false;
       const move = (ev) => {
         moved = true;
-        app.prefs.pos = { left: ev.clientX - dx, top: ev.clientY - dy };
+        const top = ev.clientY - dy;
+        app.prefs.pos = { left: ev.clientX - dx, bottom: window.innerHeight - (top + root.offsetHeight) };
         applyPos(root);
       };
       const up = () => {
-        window.removeEventListener('mousemove', move);
-        window.removeEventListener('mouseup', up);
-        if (moved) savePrefs();
+        window.removeEventListener('mousemove', move, true);
+        window.removeEventListener('mouseup', up, true);
+        if (moved) {
+          // decide pra que lado o painel cresce, conforme a borda mais próxima da página
+          app.prefs.pos = anchoredPos(root.getBoundingClientRect(), app.prefs.pos.left);
+          savePrefs();
+          applyPos(root);
+        }
       };
-      window.addEventListener('mousemove', move);
-      window.addEventListener('mouseup', up);
+      // captura: o painel barra a propagação do mouseup, então ouvimos antes dele
+      window.addEventListener('mousemove', move, true);
+      window.addEventListener('mouseup', up, true);
     });
   }
 
@@ -1261,11 +2278,72 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     if (app.statusPct != null) el.append(h('div', { class: 'sb' }, h('i', { style: `width:${Math.round(app.statusPct * 100)}%` })));
   }
 
-  function toggleCollapse() {
-    app.prefs.collapsed = !app.prefs.collapsed;
-    savePrefs();
-    render();
-    if (!app.prefs.collapsed) ensureHighlight();
+  // Recolher: o painel encolhe até a pílula no canto inferior direito. Expandir: cresce da pílula
+  // de volta pra posição onde estava. Sem animação se o sistema pedir "reduzir movimento".
+  let collapseAnimating = false;
+  async function toggleCollapse() {
+    if (collapseAnimating) return;
+    const root = ensureRoot();
+    const reduce = reduceMotion();
+    const fromEl = root.firstElementChild;
+    const from = fromEl && fromEl.getBoundingClientRect();
+    const canAnimate = !reduce && from && from.width > 0 && typeof fromEl.animate === 'function';
+    collapseAnimating = true;
+    try {
+      if (!app.prefs.collapsed) {
+        // recolher
+        const ghost = canAnimate ? fromEl.cloneNode(true) : null;
+        app.prefs.collapsed = true;
+        savePrefs();
+        render();
+        const pill = root.firstElementChild;
+        if (ghost && pill) {
+          const to = pill.getBoundingClientRect();
+          ghost.style.cssText += `;position:fixed;left:${from.left}px;top:${from.top}px;width:${from.width}px;height:${from.height}px;margin:0;pointer-events:none;transform-origin:0 0;z-index:1`;
+          root.appendChild(ghost);
+          pill.style.opacity = '0';
+          const s = Math.max(0.12, Math.min(to.width / from.width, to.height / from.height));
+          await ghost
+            .animate(
+              [
+                { transform: 'none', opacity: 1, borderRadius: '16px' },
+                { transform: `translate(${to.left - from.left}px, ${to.top - from.top}px) scale(${s})`, opacity: 0.15, borderRadius: '40px' },
+              ],
+              { duration: 260, easing: 'cubic-bezier(.4,0,.2,1)', fill: 'forwards' }
+            )
+            .finished.catch(() => {});
+          ghost.remove();
+          if (pill.isConnected) {
+            pill.style.opacity = '';
+            pill.animate([{ transform: 'scale(.7)', opacity: 0 }, { transform: 'scale(1)', opacity: 1 }], { duration: 160, easing: 'ease-out' });
+          }
+        }
+      } else {
+        // expandir
+        app.prefs.collapsed = false;
+        savePrefs();
+        render();
+        ensureHighlight();
+        const panel = root.firstElementChild;
+        if (canAnimate && panel) {
+          const to = panel.getBoundingClientRect();
+          const s = Math.max(0.12, Math.min(from.width / to.width, from.height / to.height));
+          panel.style.transformOrigin = '0 0';
+          await panel
+            .animate(
+              [
+                { transform: `translate(${from.left - to.left}px, ${from.top - to.top}px) scale(${s})`, opacity: 0.15, borderRadius: '40px' },
+                { transform: 'none', opacity: 1, borderRadius: '16px' },
+              ],
+              { duration: 280, easing: 'cubic-bezier(.2,.8,.2,1)' }
+            )
+            .finished.catch(() => {});
+          panel.style.transformOrigin = '';
+        }
+      }
+    } finally {
+      collapseAnimating = false;
+    }
   }
 
   function itemTitle(it) {
@@ -1273,6 +2351,48 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     const who = it.author ? (it.type === 'link' ? it.author : '@' + it.author.replace(/^@/, '')) : '';
     return h('div', { class: 'iba-type' }, `${T.icon} ${T.label}`, who ? h('span', { class: 'iba-author', title: who }, who) : '');
   }
+  // Botão do meio quando o item já está feito: verde "✓ Feito"; no hover, "↶ Desmarcar" (o clique desmarca).
+  function doneButton(disabled) {
+    return h(
+      'button',
+      { class: 'iba-btn done-btn', title: 'Desmarca o feito e continua neste item (U desfaz). F vai pro próximo pendente.', disabled, onclick: actToggle },
+      h('span', { class: 'is' }, '✓ Feito'),
+      h('span', { class: 'hover' }, '↶ Desmarcar')
+    );
+  }
+  // Botão do meio quando o item está pendente. Com texto no campo de resposta do visualizador, envia antes.
+  function setDoneNextLabel(btn, hasDraft) {
+    btn.textContent = hasDraft ? 'Enviar + Feito ▶' : 'Feito ▶';
+    btn.title = hasDraft ? 'Envia a resposta escrita, marca como feito e vai pro próximo (F)' : 'Marca como feito e vai pro próximo (F)';
+  }
+  // Linha ◀ / Feito / Pular, a mesma nos dois painéis (as ações sabem em qual painel estão).
+  function navRow(q, cur, busy = false) {
+    const i = cur ? q.indexOf(cur) : -1;
+    let mid;
+    if (cur && isDone(cur)) mid = doneButton(busy);
+    else {
+      // pisca quando você já reagiu/respondeu mas o item ainda não foi marcado
+      mid = h('button', { class: 'iba-btn primary iba-done-next' + (cur && cur.handled ? ' pulse' : ''), disabled: busy || !cur, onclick: actDone });
+      setDoneNextLabel(mid, !!(app.viewerActive && normText(app.viewerDraft)));
+    }
+    return h(
+      'div',
+      { class: 'iba-row' },
+      h('button', { class: 'iba-btn', title: 'Item anterior da fila (P)', onclick: actPrev, disabled: busy || i <= 0 }, '◀'),
+      mid,
+      h('button', { class: 'iba-btn', title: 'Pula pro próximo pendente sem marcar (N)', onclick: actNext, disabled: busy || !cur || !nextPendingAfter(q, i) }, 'Pular ▶')
+    );
+  }
+  // Estrutura comum dos painéis: cabeçalho, corpo, linha de status e rodapé de atalhos.
+  function panelShell(cls, head, body, keys) {
+    const panel = h('div', { class: cls }, head, body);
+    app.statusEl = h('div', { class: 'iba-status' });
+    panel.append(app.statusEl);
+    paintStatus();
+    if (keys) panel.append(keys);
+    return panel;
+  }
+
   function itemCard(it, q, extraClass) {
     const done = isDone(it);
     const pos = q ? q.indexOf(it) : -1;
@@ -1283,9 +2403,15 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     const shown = it.att.slice(0, 3);
     for (const [k, t] of shown) card.append(h('div', { class: 'iba-att' }, k === 'audio' ? '🎤 Áudio junto' : `💬 “${trunc(t, 110)}”`));
     if (it.att.length > shown.length) card.append(h('div', { class: 'iba-att' }, `+ ${it.att.length - shown.length} mensagem(ns) junto`));
+    // minhas respostas, com o ícone de resposta
+    const replies = it.replies || [];
+    for (const t of replies.slice(-2)) card.append(h('div', { class: 'iba-att iba-mine', title: 'Sua resposta' }, t ? `↩ “${trunc(t, 110)}”` : '↩ Você respondeu'));
+    if (replies.length > 2) card.append(h('div', { class: 'iba-att iba-mine' }, `↩ + ${replies.length - 2} resposta(s) sua(s)`));
+    // feito/pendente é indicado pelo botão do meio; aqui só a reação (ou "respondeu" sem texto conhecido)
     const badges = h('div', { class: 'iba-badges' });
-    if (!extraClass) badges.append(h('span', { class: 'iba-badge ' + (done ? 'b-done' : 'b-pend') }, done ? '✓ Feito' : 'Pendente'));
-    if (it.handled) badges.append(h('span', { class: 'iba-badge b-hand' }, it.handled));
+    // ️: mostra como emoji colorido (o Instagram guarda "❤" sem o seletor de variação)
+    if (it.react) badges.append(h('span', { class: 'iba-badge b-hand' }, `Você reagiu ${it.react.includes('️') ? it.react : it.react + '️'}`));
+    else if (it.handled && !replies.length) badges.append(h('span', { class: 'iba-badge b-hand' }, it.handled));
     if (it.unav) badges.append(h('span', { class: 'iba-badge b-unav' }, (it.note || 'Indisponível') + ' — pode marcar sem ver'));
     else if (it.note) badges.append(h('span', { class: 'iba-badge b-note' }, it.note));
     if (badges.childNodes.length) card.append(badges);
@@ -1296,8 +2422,11 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     const name = app.partnerName ? h('small', null, ' · ' + app.partnerName) : '';
     const head = h(
       'div',
-      { class: 'iba-head', title: 'Arraste para mover' },
-      h('div', { class: 'iba-title' }, '📥 Backlog', name),
+      { class: 'iba-head', title: `Backlog Assistant v${SCRIPT_VERSION} · arraste para mover` },
+      h('div', { class: 'iba-title' }, '📥 Backlog', name, testBadge()),
+      collapse
+        ? h('button', { class: 'iba-ib' + (app.prefs.list ? ' on' : ''), title: app.prefs.list ? 'Voltar ao item (L)' : 'Ver todos os itens em lista (L)', onclick: toggleList }, '☰')
+        : '',
       collapse ? h('button', { class: 'iba-ib', title: 'Recolher (H)', onclick: toggleCollapse }, '–') : '',
       close ? h('button', { class: 'iba-ib', title: 'Fechar', onclick: close }, '✕') : ''
     );
@@ -1327,6 +2456,129 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     return sec;
   }
 
+  /* ---------- modo lista ---------- */
+  function toggleList() {
+    app.prefs.list = !app.prefs.list;
+    app.listFollow = true; // ao abrir, rola a lista até o item atual
+    savePrefs();
+    render();
+  }
+  function toggleItemDone(it) {
+    pushUndo(it.id);
+    app.st.manual[it.id] = isDone(it) ? 'p' : 'd';
+    saveState();
+    render();
+    ensureHighlight();
+  }
+  function listRow(it, i, cur) {
+    const T = TYPES[it.type];
+    const done = isDone(it);
+    const who = it.author
+      ? it.type === 'link'
+        ? it.author
+        : '@' + it.author.replace(/^@/, '')
+      : it.text
+        ? `“${trunc(it.text, 48)}”`
+        : it.note || T.label;
+    const extras = [];
+    const nText = it.att.filter((a) => a[0] === 'texto').length;
+    const nAudio = it.att.filter((a) => a[0] === 'audio').length;
+    if (nText) extras.push(nText > 1 ? `💬${nText}` : '💬');
+    if (nAudio) extras.push('🎤');
+    if (it.handled) extras.push(it.handled.startsWith('Você reagiu') ? it.handled.replace('Você reagiu ', '') : '↩');
+    const tip = [
+      `${T.label}${it.author ? ' · ' + who : ''} — ${cap(fmtFull.format(it.ts))}`,
+      it.text ? `“${it.text}”` : '',
+      ...it.att.map(([k, t]) => (k === 'audio' ? '🎤 Áudio' : `💬 “${t}”`)),
+      it.handled,
+      it.unav ? it.note || 'Indisponível' : '',
+      'Clique para ir até o item',
+    ]
+      .filter(Boolean)
+      .join('\n');
+    return h(
+      'div',
+      {
+        class: 'iba-li' + (it === cur ? ' cur' : '') + (done ? ' done' : ''),
+        'data-id': it.id,
+        title: tip,
+        onclick: () => {
+          app.st.currentId = it.id;
+          go();
+        },
+      },
+      h(
+        'span',
+        {
+          class: 'iba-chk',
+          title: done ? 'Marcar como pendente' : 'Marcar como feito',
+          onclick: (e) => {
+            e.stopPropagation();
+            toggleItemDone(it);
+          },
+        },
+        '✓'
+      ),
+      h('span', { class: 'iba-li-ico' }, it.unav ? '⚠️' : T.icon),
+      h('span', { class: 'iba-li-time' }, fmtTime.format(it.ts)),
+      h('span', { class: 'iba-li-who' }, who),
+      extras.length ? h('span', { class: 'iba-li-extra' }, extras.join(' ')) : '',
+      h('span', { class: 'iba-li-num' }, `#${i + 1}`)
+    );
+  }
+  function listView(q, cur) {
+    const wrap = h('div');
+    const pendingOnly = !!app.prefs.listPendingOnly;
+    const nPending = q.filter((x) => !isDone(x)).length;
+    const seg = (label, on, value) =>
+      h(
+        'button',
+        {
+          class: 'iba-seg-b' + (on ? ' on' : ''),
+          onclick: () => {
+            app.prefs.listPendingOnly = value;
+            app.listFollow = true;
+            savePrefs();
+            render();
+          },
+        },
+        label
+      );
+    wrap.append(h('div', { class: 'iba-seg' }, seg(`Todos · ${q.length}`, !pendingOnly, false), seg(`Pendentes · ${nPending}`, pendingOnly, true)));
+    const list = h('div', { class: 'iba-list' });
+    let lastDay = '';
+    q.forEach((it, i) => {
+      if (pendingOnly && isDone(it) && it !== cur) return;
+      const day = fmtDayHead.format(it.ts);
+      if (day !== lastDay) {
+        list.append(h('div', { class: 'iba-day' }, day));
+        lastDay = day;
+      }
+      list.append(listRow(it, i, cur));
+    });
+    if (!list.children.length) list.append(h('div', { class: 'iba-empty' }, 'Nada pendente aqui. 🎉'));
+    list.addEventListener('scroll', () => (app.listScroll = list.scrollTop), { passive: true });
+    app.listEl = list;
+    wrap.append(list);
+    return wrap;
+  }
+  // Depois de redesenhar: mantém a rolagem da lista, ou rola até o item atual se ele mudou.
+  function settleList(curId) {
+    const list = app.listEl;
+    if (!list || !list.isConnected) return;
+    const row = curId && list.querySelector(`.iba-li[data-id="${window.CSS.escape(curId)}"]`);
+    const follow = app.listFollow || curId !== app.listCurId;
+    app.listFollow = false;
+    app.listCurId = curId;
+    list.scrollTop = app.listScroll || 0;
+    if (follow && row) {
+      const top = row.offsetTop;
+      const visible = top >= list.scrollTop + 24 && top + row.offsetHeight <= list.scrollTop + list.clientHeight;
+      if (!visible) list.scrollTop = Math.max(0, top - list.clientHeight / 2);
+    }
+    app.listScroll = list.scrollTop;
+  }
+
   function mainBody() {
     const body = h('div', { class: 'iba-body' });
     const q = queue();
@@ -1343,39 +2595,21 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
       body.append(h('div', { class: 'iba-empty' }, h('b', null, '📭'), 'Nenhum item na fila com os filtros atuais.'));
     } else {
       if (!left) body.append(h('div', { class: 'iba-empty' }, h('b', null, '🎉'), 'Tudo em dia! Novos compartilhamentos entram no fim da fila sozinhos.'));
-      if (cur) {
-        if (app.located === false)
-          body.append(h('div', { class: 'iba-warn' }, 'Não encontrei este item na conversa. ', h('a', { onclick: actCenter }, 'Tentar de novo')));
-        body.append(itemCard(cur, q));
-      }
-      const i = cur ? q.indexOf(cur) : -1;
-      const hasNext = cur && !!nextPendingAfter(q, i);
-      const curDone = cur && isDone(cur);
-      const feito = curDone
-        ? h('button', { class: 'iba-btn primary', title: 'Vai para o próximo pendente (F)', onclick: actDone, disabled: !hasNext }, 'Próximo ▶')
-        : h(
-            'button',
-            { class: 'iba-btn primary' + (cur && cur.handled ? ' pulse' : ''), title: 'Marca como feito e vai pro próximo (F)', onclick: actDone, disabled: !cur },
-            '✓ Feito'
-          );
-      body.append(
-        h(
-          'div',
-          { class: 'iba-row' },
-          h('button', { class: 'iba-btn', title: 'Item anterior da fila (P)', onclick: actPrev, disabled: i <= 0 }, '◀'),
-          feito,
-          h('button', { class: 'iba-btn', title: 'Pula pro próximo pendente sem marcar (N)', onclick: actNext, disabled: !hasNext }, 'Pular ▶')
-        )
-      );
-      body.append(
-        h(
-          'div',
-          { class: 'iba-row' },
-          h('button', { class: 'iba-btn sm', title: 'Desfaz a última marcação (U)', onclick: actUndo, disabled: !app.st.undo.length }, '↶ Desfazer'),
-          h('button', { class: 'iba-btn sm', title: 'Volta a mostrar o item atual (C)', onclick: actCenter, disabled: !cur }, '◎ Ir ao item'),
-          h('button', { class: 'iba-btn sm', title: 'Alterna feito/pendente sem sair do item', onclick: actToggle, disabled: !cur }, curDone ? 'Reabrir' : 'Marcar ✓')
-        )
-      );
+      if (cur && app.located === false)
+        body.append(h('div', { class: 'iba-warn' }, 'Não encontrei este item na conversa. ', h('a', { onclick: actCenter }, 'Tentar de novo')));
+      if (app.prefs.list) body.append(listView(q, cur));
+      else if (cur) body.append(itemCard(cur, q));
+      body.append(navRow(q, cur));
+      // marcar/desmarcar fica com o botão do meio (Feito ▶ / ✓ Feito → ↶ Desmarcar)
+      if (!app.prefs.list)
+        body.append(
+          h(
+            'div',
+            { class: 'iba-row' },
+            h('button', { class: 'iba-btn sm', title: 'Desfaz a última marcação (U)', onclick: actUndo, disabled: !app.st.undo.length }, '↶ Desfazer'),
+            h('button', { class: 'iba-btn sm', title: 'Volta a mostrar o item atual (C)', onclick: actCenter, disabled: !cur }, '◎ Ir ao item')
+          )
+        );
       const firstPending = q.find((x) => !isDone(x));
       if (firstPending && cur && firstPending.ts < cur.ts)
         body.append(h('div', { class: 'iba-warn' }, `Há ${q.filter((x) => !isDone(x) && x.ts < cur.ts).length} pendente(s) antes deste. `, h('a', { onclick: actFirstPending }, 'Ir ao primeiro')));
@@ -1440,6 +2674,8 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
           );
         box.append(opt('Contar como feito o que já reagi ou respondi', `${nHandled} itens desde o início`, 'autoDone'));
         box.append(opt('Ocultar stories expirados', 'Não dá pra assistir mesmo', 'hideExpired'));
+        box.append(opt('Voltar ao item depois de enviar mensagem', 'Quando o item atual estava na tela; o Instagram joga a conversa pro fim', 'holdOnSend'));
+        box.append(opt('Avançar sozinho no visualizador', 'Depois de reagir ou responder por lá, marca como feito e abre o próximo', 'autoAdvance'));
         box.append(
           h(
             'div',
@@ -1457,8 +2693,14 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
             'div',
             { class: 'iba-row' },
             h('button', { class: 'iba-btn sm', onclick: copyBackup }, 'Copiar backup'),
-            h('button', { class: 'iba-btn sm', onclick: restoreBackup }, 'Restaurar'),
-            h('button', { class: 'iba-btn sm', onclick: (e) => resetAll(e.currentTarget) }, 'Zerar progresso')
+            h('button', { class: 'iba-btn sm', onclick: restoreBackup }, 'Restaurar backup')
+          )
+        );
+        box.append(
+          h(
+            'div',
+            { class: 'iba-row' },
+            h('button', { class: 'iba-btn sm', title: 'Pede um segundo clique pra confirmar', onclick: (e) => resetAll(e.currentTarget) }, 'Zerar progresso')
           )
         );
         return box;
@@ -1517,6 +2759,83 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     return body;
   }
 
+  /* ---------- painel do visualizador (resposta rápida + navegação) ---------- */
+  function viewerPanel() {
+    const q = queue();
+    const it = viewerItem();
+    const i = it ? q.indexOf(it) : -1;
+    const done = q.filter(isDone).length;
+    const busy = !!app.viewerBusy;
+    const head = h(
+      'div',
+      { class: 'iba-head', style: 'cursor:default' },
+      h('div', { class: 'iba-title' }, '📥 ', i >= 0 ? `${i + 1} de ${q.length}` : 'Backlog', h('small', null, ` · ${q.length - done} restantes`), testBadge())
+    );
+    const body = h('div', { class: 'iba-body' });
+    if (it) body.append(itemCard(it, q));
+    // barra de reações: a minha fica destacada (clicar remove); clicar em outra troca
+    const rx = h('div', { class: 'iba-rx' });
+    QUICK_REACTIONS.forEach((emoji, k) => {
+      const mine = it && it.react && emojiKey(it.react) === emojiKey(emoji);
+      const title = mine ? `Sua reação · clique pra remover (${k + 1})` : it && it.react ? `Trocar sua reação por ${emoji} (${k + 1})` : `Reagir ${emoji} na DM (${k + 1})`;
+      rx.append(h('button', { class: 'iba-rx-b' + (mine ? ' on' : ''), title, disabled: busy || !it, onclick: () => viewerReact(emoji) }, emoji));
+    });
+    body.append(rx);
+    // multilinha: Enter envia, Shift+Enter quebra linha; cresce até ~6 linhas
+    const input = h('textarea', {
+      class: 'iba-input iba-reply',
+      rows: '1',
+      placeholder: `Responder${app.partnerName ? ' pra ' + app.partnerName : ''} na DM… (Enter envia · Shift+Enter quebra linha)`,
+      value: app.viewerDraft || '',
+      disabled: busy || !it,
+    });
+    const grow = () => {
+      input.style.height = 'auto';
+      input.style.height = Math.min(input.scrollHeight + 2, 132) + 'px';
+    };
+    input.addEventListener('input', () => {
+      app.viewerDraft = input.value;
+      grow();
+      // com texto escrito, o "Feito ▶" vira "Enviar + Feito ▶" (envia a resposta antes de avançar)
+      const b = body.querySelector('.iba-done-next');
+      if (b) setDoneNextLabel(b, !!normText(input.value));
+      fitToViewport();
+    });
+    setTimeout(grow, 0);
+    input.addEventListener('keydown', async (e) => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        if (!normText(input.value)) return;
+        const r = await viewerReply(input.value);
+        if (r) app.viewerDraft = '';
+        render();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        input.blur();
+      }
+    });
+    app.viewerInput = input;
+    body.append(h('div', { class: 'iba-row' }, input));
+    body.append(navRow(q, it, busy));
+    body.append(
+      h(
+        'label',
+        { class: 'iba-opt' },
+        h('input', {
+          type: 'checkbox',
+          checked: !!app.st.settings.autoAdvance,
+          onchange: (e) => {
+            app.st.settings.autoAdvance = e.target.checked;
+            saveState();
+            render();
+          },
+        }),
+        h('span', null, 'Avançar sozinho', h('small', null, 'Depois de reagir ou responder, marca como feito e abre o próximo'))
+      )
+    );
+    return panelShell('iba-panel iba-viewer', head, body, keysFooter(true));
+  }
+
   function signature() {
     const q = queue();
     const cur = currentItem(q);
@@ -1524,11 +2843,18 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
       app.view,
       app.prefs.collapsed,
       app.prefs.open,
+      app.prefs.list,
+      app.prefs.listPendingOnly,
+      app.viewerActive,
+      app.viewerItemId,
+      app.viewerBusy,
       q.length,
       q.filter(isDone).length,
       cur && cur.id,
       cur && cur.handled,
       cur && cur.att.length,
+      cur && cur.react,
+      cur && (cur.replies || []).length,
       app.located,
       app.st && app.st.settings,
       app.st && app.st.undo.length,
@@ -1537,8 +2863,45 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     ]);
   }
 
+  // Redesenha o painel e anima a mudança de altura (lista, seções, avisos…).
   // soft = true: só redesenha se algo visível mudou (chamado pelo ciclo periódico)
+  const reduceMotion = () => !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  const panelKind = (el) => (el ? (el.classList.contains('iba-pill') ? 'pill' : el.classList.contains('iba-viewer') ? 'viewer' : 'main') : null);
   function render(soft) {
+    const root = ensureRoot();
+    const prev = root.querySelector(':scope > .iba-panel, :scope > .iba-pill');
+    const prevRect = prev ? prev.getBoundingClientRect() : null;
+    const prevH = prevRect ? prevRect.height : 0;
+    const prevKind = panelKind(prev);
+    renderNow(soft);
+    const panel = root.querySelector(':scope > .iba-panel, :scope > .iba-pill');
+    if (!panel || panel === prev || collapseAnimating || reduceMotion() || typeof panel.animate !== 'function') return;
+    const kind = panelKind(panel);
+    if (kind !== prevKind) {
+      // troca de painel (DMs ↔ visualizador…): o antigo esmaece onde estava, o novo aparece esmaecendo
+      if (prev && prevRect && prevRect.width > 0) {
+        prev.style.cssText += `;position:fixed;left:${prevRect.left}px;top:${prevRect.top}px;width:${prevRect.width}px;height:${prevRect.height}px;margin:0;pointer-events:none;z-index:0`;
+        root.appendChild(prev);
+        prev
+          .animate([{ opacity: 1 }, { opacity: 0, transform: 'scale(.98)' }], { duration: 150, easing: 'ease-in', fill: 'forwards' })
+          .finished.catch(() => {})
+          .then(() => prev.remove());
+      }
+      panel.animate([{ opacity: 0, transform: 'translateY(6px) scale(.985)' }, { opacity: 1, transform: 'none' }], { duration: 200, easing: 'ease-out' });
+      return;
+    }
+    if (kind === 'pill') return;
+    const newH = panel.getBoundingClientRect().height;
+    if (!prevH || Math.abs(newH - prevH) < 3) return;
+    panel.style.overflow = 'hidden';
+    const anim = panel.animate([{ height: `${prevH}px` }, { height: `${newH}px` }], { duration: 220, easing: 'cubic-bezier(.2,.8,.2,1)' });
+    anim.finished
+      .catch(() => {})
+      .then(() => {
+        if (panel.isConnected) panel.style.overflow = '';
+      });
+  }
+  function renderNow(soft) {
     const root = ensureRoot();
     if (soft) {
       // o ciclo periódico só redesenha o painel principal, e só se algo visível mudou
@@ -1547,8 +2910,12 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     }
     app.lastSig = app.view === 'main' && app.st ? signature() : '';
 
+    // preserva o foco da caixa de resposta do visualizador entre redesenhos
+    const replyFocused = app.viewerInput && document.activeElement === app.viewerInput;
+    app.viewerInput = null;
     root.textContent = '';
     app.statusEl = null;
+    app.listEl = null;
     applyPos(root);
     if (app.view === 'hidden' || !app.pathId) {
       root.style.display = 'none';
@@ -1560,62 +2927,206 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
       root.append(h('button', { class: 'iba-pill', title: 'Organizar os compartilhamentos desta conversa', onclick: openSetup }, '📥 Backlog', h('small', null, 'começar')));
       return;
     }
+    if (app.view === 'main' && app.viewerActive && app.st) {
+      root.append(viewerPanel());
+      fitToViewport();
+      if (replyFocused && app.viewerInput && !app.viewerInput.disabled) {
+        app.viewerInput.focus();
+        app.viewerInput.setSelectionRange(app.viewerInput.value.length, app.viewerInput.value.length);
+      }
+      return;
+    }
     if (app.view === 'main' && app.prefs.collapsed) {
       const q = queue();
       const done = q.filter(isDone).length;
-      root.append(h('button', { class: 'iba-pill', title: 'Abrir painel (H)', onclick: toggleCollapse }, '📥', `${done}/${q.length}`, h('small', null, `${q.length - done} restantes`)));
+      root.append(h('button', { class: 'iba-pill', title: 'Abrir painel (H)', onclick: toggleCollapse }, '📥', `${done}/${q.length}`, h('small', null, `${q.length - done} restantes`), testBadge()));
       return;
     }
 
-    const panel = h('div', { class: 'iba-panel' });
     const confirmed = app.st && app.st.startConfirmed;
-    if (app.view === 'main') panel.append(header(root, { collapse: true }));
-    else
-      panel.append(
-        header(root, {
-          close: () => {
-            if (app.picking) stopPicking();
-            app.previewItem = null;
-            app.view = confirmed ? 'main' : 'pill';
-            render();
-            ensureHighlight();
-            if (confirmed) jumpTo(currentItem());
-          },
-        })
-      );
-    if (app.view === 'setup') panel.append(setupBody());
-    else if (app.view === 'preview' && app.previewItem) panel.append(previewBody());
-    else panel.append(mainBody());
-
-    app.statusEl = h('div', { class: 'iba-status' });
-    panel.append(app.statusEl);
-    paintStatus();
-    if (app.view === 'main')
-      panel.append(
-        h(
-          'div',
-          { class: 'iba-keys' },
-          h('kbd', null, 'F'),
-          ' feito  ',
-          h('kbd', null, 'N'),
-          ' pular  ',
-          h('kbd', null, 'P'),
-          ' anterior  ',
-          h('kbd', null, 'U'),
-          ' desfazer  ',
-          h('kbd', null, 'C'),
-          ' ir ao item  ',
-          h('kbd', null, 'H'),
-          ' recolher'
-        )
-      );
-    root.append(panel);
+    const head =
+      app.view === 'main'
+        ? header(root, { collapse: true })
+        : header(root, {
+            close: () => {
+              if (app.picking) stopPicking();
+              app.previewItem = null;
+              app.view = confirmed ? 'main' : 'pill';
+              render();
+              ensureHighlight();
+              if (confirmed) jumpTo(currentItem());
+            },
+          });
+    const body = app.view === 'setup' ? setupBody() : app.view === 'preview' && app.previewItem ? previewBody() : mainBody();
+    root.append(panelShell('iba-panel', head, body, app.view === 'main' ? keysFooter(false) : null));
+    fitToViewport();
+    if (app.listEl) settleList(app.st && app.st.currentId);
   }
+
+  // Garante que o painel inteiro caiba na janela: encolhe a lista se preciso e empurra o painel pra dentro da tela.
+  function fitToViewport() {
+    const root = document.getElementById('iba-root');
+    if (!root || root.style.display === 'none' || !root.firstChild) return;
+    const margin = 8;
+    const list = app.listEl && app.listEl.isConnected ? app.listEl : null;
+    if (list) list.style.maxHeight = '';
+    applyPos(root);
+    // posição salva antes da regra de âncora: aplica a regra uma vez, sem mover o painel
+    const p = app.prefs.pos;
+    if (!app.viewerActive && !app.prefs.collapsed && p && !p.a && isFinite(p.left) && root.querySelector('.iba-panel')) {
+      app.prefs.pos = anchoredPos(root.getBoundingClientRect(), p.left);
+      savePrefs();
+      applyPos(root);
+    }
+    // espaço disponível: preso por baixo, o que há acima da base; preso por cima, o que há abaixo do topo
+    const px = (v) => (v && v !== 'auto' ? parseFloat(v) : null);
+    const anchoredBottom = px(root.style.bottom);
+    const anchoredTop = anchoredBottom == null ? px(root.style.top) : null;
+    // preso por cima, cresce pra baixo só até o topo da caixa de mensagem
+    const limit = bottomLimit();
+    const avail =
+      anchoredBottom != null
+        ? window.innerHeight - anchoredBottom - margin
+        : anchoredTop != null
+          ? limit - anchoredTop - margin
+          : window.innerHeight - margin * 2;
+    // altura do conteúdo (o painel tem max-height e rolaria por dentro antes de a lista encolher)
+    const panel = root.firstChild;
+    const need = panel.scrollHeight + 2;
+    if (list && need > avail) {
+      const lh = list.getBoundingClientRect().height;
+      list.style.maxHeight = Math.max(140, Math.floor(lh - (need - avail))) + 'px';
+    }
+    const r = root.getBoundingClientRect();
+    // preso por cima: não passa do topo da caixa de mensagem; nos outros casos, da janela
+    const maxBottom = anchoredTop != null ? limit - margin : window.innerHeight - margin;
+    if (r.top < margin || r.bottom > maxBottom) {
+      const top = Math.max(margin, Math.min(maxBottom - r.height, r.top));
+      root.style.top = top + 'px';
+      root.style.bottom = 'auto';
+    }
+  }
+  let resizeTimer = 0;
+  window.addEventListener('resize', () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      fitToViewport();
+      if (app.listEl) settleList(app.st && app.st.currentId);
+    }, 120);
+  });
 
   /* =====================================================================
    * INÍCIO
    * ===================================================================== */
+  /* =====================================================================
+   * PROTEÇÃO CONTRA SAIR DA CONVERSA
+   * Numa conversa com backlog configurado, um clique em link que leva pra fora das DMs (barra lateral,
+   * perfis, links dentro do visualizador…) pede confirmação: voltar exigiria carregar o histórico de novo.
+   * Passam direto: outras conversas/caixa de entrada, o visualizador de post/reel, nova aba, links externos.
+   * ===================================================================== */
+  const guardActive = () => !!(app.pathId && app.st && app.st.startConfirmed);
+  function leavesDirect(url) {
+    let u;
+    try {
+      u = new URL(url, location.href);
+    } catch (e) {
+      return false;
+    }
+    if (u.origin !== location.origin) return false; // externos: o Instagram abre em outra aba
+    return !(u.pathname.startsWith('/direct/') || SEL.viewerPath.test(u.pathname));
+  }
+  let leaveConfirmed = null; // link liberado pelo usuário no diálogo
+  window.addEventListener(
+    'click',
+    (e) => {
+      if (!guardActive() || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+      const a = e.target && e.target.closest && e.target.closest('a[href]');
+      if (!a || a.closest('#iba-root, #iba-confirm') || inSnap(a) || a.target === '_blank') return;
+      const href = a.getAttribute('href') || '';
+      if (!href || href.startsWith('#') || /^javascript:/i.test(href) || !leavesDirect(a.href)) return;
+      if (leaveConfirmed === a) {
+        leaveConfirmed = null;
+        return; // segue o link
+      }
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      confirmLeave(a);
+    },
+    true
+  );
+  // Diálogo próprio (o confirm() do navegador trava a página). "Ficar" é o padrão: Enter, Esc ou clique fora.
+  function confirmLeave(a) {
+    document.getElementById('iba-confirm')?.remove();
+    const path = new URL(a.href).pathname;
+    const where = path === '/' ? 'a página inicial' : `${path.replace(/\/$/, '')}`;
+    const close = () => {
+      ov.remove();
+      window.removeEventListener('keydown', onKey, true);
+    };
+    const stay = h('button', { class: 'iba-btn primary', onclick: close }, 'Ficar na conversa');
+    const leave = h(
+      'button',
+      {
+        class: 'iba-btn sm',
+        onclick: () => {
+          close();
+          leaveConfirmed = a;
+          a.click();
+        },
+      },
+      'Sair mesmo assim'
+    );
+    const ov = h(
+      'div',
+      { id: 'iba-confirm', onclick: (e) => e.target === ov && close() },
+      h(
+        'div',
+        { class: 'iba-confirm-box', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Sair da conversa?' },
+        h('div', { class: 'iba-h' }, 'Sair da conversa?'),
+        h('p', { class: 'iba-p' }, 'Esse link leva pra ', h('b', null, where), '. Ao voltar, o histórico da conversa vai precisar ser carregado de novo.'),
+        h('div', { class: 'iba-row' }, leave, stay)
+      )
+    );
+    const onKey = (e) => {
+      if (e.key === 'Escape' || e.key === 'Enter') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        close();
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    for (const type of ['mousedown', 'mouseup', 'pointerdown', 'pointerup']) ov.addEventListener(type, (e) => e.stopPropagation());
+    document.body.appendChild(ov);
+    stay.focus();
+  }
+
+  // Reage na hora a mudanças de URL do Instagram (abrir/fechar visualizador, trocar de conversa),
+  // em vez de esperar o ciclo de 1 s: roda o ciclo a cada 50 ms por ~3 s.
+  function fastTicks() {
+    clearTimeout(app.fastTimer);
+    let n = 0;
+    const run = () => {
+      tick();
+      if (++n < 60) app.fastTimer = setTimeout(run, 50);
+    };
+    run();
+  }
+  function onUrlChange() {
+    if (app.pathId && SEL.viewerPath.test(location.pathname)) app.viewerPendingUntil = Date.now() + 3000;
+    else app.viewerPendingUntil = 0;
+    fastTicks();
+  }
+  for (const method of ['pushState', 'replaceState']) {
+    const original = history[method];
+    history[method] = function (...args) {
+      const result = original.apply(this, args);
+      setTimeout(onUrlChange, 0);
+      return result;
+    };
+  }
+  window.addEventListener('popstate', () => setTimeout(onUrlChange, 0));
+
   setInterval(tick, CONFIG.TICK_MS);
   tick();
-  log('Carregado. Abra uma conversa em instagram.com/direct.');
+  log(`v${SCRIPT_VERSION} carregado. Abra uma conversa em instagram.com/direct.`);
 })();
