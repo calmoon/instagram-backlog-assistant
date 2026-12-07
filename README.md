@@ -35,7 +35,7 @@ No Tampermonkey em Chrome recente, também é preciso ligar **Permitir scripts d
 Os atalhos não funcionam enquanto você digita na caixa de mensagem.
 
 Também vale saber:
-- **Responder sem pular:** no hover de qualquer mensagem, o Responder com **ponto amarelo** abre a resposta sem rolar a conversa pro fim.
+- **Responder sem pular:** no hover de qualquer mensagem, o Responder com **ponto amarelo** abre a barra "Respondendo a…" sem a conversa sair do lugar. O X (ou `Esc`) fecha a barra. Ao enviar, aparece um indicador "Enviando…" por um instante, e a conversa continua onde estava. Foto, áudio ou GIF com a barra aberta também saem como resposta.
 - **Visualizador:** com um post ou reel aberto (clicando na mídia ou com `O`), um painel ao lado deixa reagir, responder e ir pro próximo item sem voltar pra DM.
 - **Filtros e Opções**, no painel, escolhem os tipos de item da fila e ajustam o comportamento.
 - Ao abrir a conversa, o script rola até o item atual pra carregar o histórico. Em backlogs longos isso leva alguns segundos (`Esc` cancela).

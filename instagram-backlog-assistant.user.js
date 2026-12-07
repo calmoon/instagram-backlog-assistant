@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram DM Backlog Assistant
 // @namespace    ig-backlog-assistant
-// @version      2.0.2
+// @version      2.1.0
 // @description  Fila dos compartilhamentos recebidos numa DM, do mais antigo pro mais novo, com pulo instantâneo, destaque, progresso salvo e resposta rápida pelo visualizador. Só age no Instagram quando você aciona um botão ou atalho do painel.
 // @homepageURL  https://github.com/calmoon/instagram-backlog-assistant
 // @supportURL   https://github.com/calmoon/instagram-backlog-assistant/issues
@@ -554,7 +554,8 @@
     cancelLoad: false,
     located: null,
     test: TEST_N, // > 0 = modo de teste nesta aba
-    replyArmed: null, // {id, at}: "Responder sem pular" aguardando o envio
+    ownReply: null, // {target, name, label, thumb}: barra "Respondendo a…" do "Responder sem pular" aberta
+    ownSending: false, // enviando a resposta da nossa barra (véu na tela, teclado parado)
     viewerActive: false, // visualizador do Instagram aberto sobre a conversa
     viewerFlag: false, // o visualizador foi aberto pelo script
     viewerItemId: null,
@@ -1014,28 +1015,520 @@
     }
     return !normText(box && box.innerText);
   }
+  let internalCancel = false;
   async function cancelReplyMode() {
     const c = realOnes(SEL.cancelReply)[0];
-    if (c) c.click();
+    internalCancel = true;
+    try {
+      if (c) c.click();
+    } finally {
+      internalCancel = false;
+    }
     await sleep(150);
   }
 
-  /* ---------- Responder sem pular (botão no hover da mensagem e tecla R) ---------- */
-  // target: {id, ts} de qualquer mensagem (um item da fila também serve)
-  async function replyWithoutJump(target, el) {
-    el = el && el.isConnected ? el : await ensureRendered(target);
-    const btn = el && messageAction(el, SEL.replyBtn);
-    if (!btn) {
-      setStatus('Botão Responder desta mensagem não encontrado.', null, 4000);
-      return;
+  /* ---------- Responder / X de "Respondendo a…" / enviar sem pular pro fim ---------- */
+  // Entrar ou sair do modo resposta não rola a conversa: o Instagram desmonta a lista e monta outra,
+  // que nasce no fim. A troca acontece num microtask logo depois do clique, antes da pintura. Um
+  // MutationObserver pega a lista nova nesse instante e já a posiciona onde a antiga estava (as duas
+  // têm a mesma altura total), então o pulo nem chega à tela. Depois, keepAnchor acerta o último
+  // pixel a cada quadro, enquanto as mensagens renderizam e a barra "Respondendo a…" muda de altura.
+  // anchor: {id, off}, a mensagem a manter e a distância dela ao topo da área da conversa.
+  function holdThroughJump(anchor) {
+    const old = scroller();
+    if (old) {
+      const pos = { viewTop: viewTopOf(old), y: old.getBoundingClientRect().top };
+      const mo = new MutationObserver(() => {
+        if (old.isConnected && old.clientHeight > 0) return;
+        mo.disconnect();
+        app.sc = null;
+        const sc = scroller();
+        if (sc && sc !== old) placeLikeOld(sc, pos);
+      });
+      mo.observe(document.body, { childList: true, subtree: true });
+      setTimeout(() => mo.disconnect(), 1500);
     }
-    btn.click(); // abre a resposta nativa do Instagram (que joga a conversa pro fim)
-    app.replyArmed = { target: { id: target.id, ts: target.ts }, at: Date.now() };
-    await sleep(120);
-    await jumpTo(target, false, false); // volta pra mensagem
+    return keepAnchor(anchor);
+  }
+  // A mensagem no meio da área da conversa, como âncora.
+  function scrollAnchor(sc) {
+    const s = sc.getBoundingClientRect();
+    const mid = (s.top + s.bottom) / 2;
+    let best = null;
+    for (const a of visibleMessages(sc)) {
+      const r = a.getBoundingClientRect();
+      if (r.bottom < s.top || r.top > s.bottom) continue;
+      const d = Math.abs((r.top + r.bottom) / 2 - mid);
+      if (best && d >= best.d) continue;
+      const id = msgIdOfEl(a);
+      if (id) best = { id, d, off: r.top - s.top };
+    }
+    return best;
+  }
+  // Posição do conteúdo no topo da área visível, contada do início do conteúdo (vale pra lista
+  // normal e pra column-reverse, que é como o Instagram monta a conversa).
+  const viewTopOf = (sc) => (isReversed(sc) ? sc.scrollHeight - sc.clientHeight + sc.scrollTop : sc.scrollTop);
+  function setViewTop(sc, vt) {
+    sc.scrollTop = isReversed(sc) ? vt - (sc.scrollHeight - sc.clientHeight) : vt;
+  }
+  // Lista nova (remontada) no lugar onde a antiga estava: as duas têm a mesma altura total.
+  function placeLikeOld(sc, old) {
+    setViewTop(sc, old.viewTop + sc.getBoundingClientRect().top - old.y);
+  }
+  async function keepAnchor(anchor) {
+    const token = app.jumpToken;
+    let userScrolled = false;
+    const onWheel = () => (userScrolled = true);
+    window.addEventListener('wheel', onWheel, { capture: true, passive: true });
+    try {
+      // Segura até a conversa ficar 1 s sem precisar de correção (no máximo 6 s). Em conversas longas,
+      // montar a lista nova trava a página por ~1,5 s; a barra "Respondendo a…" muda a altura depois;
+      // e um envio pode remontar a lista de novo quando o Instagram confirma (~0,5 s depois).
+      const t0 = Date.now();
+      let misses = 0;
+      let seen = false;
+      let stableSince = t0;
+      let last = null; // última lista vista com a mensagem no lugar: {sc, viewTop, y}
+      const running = () => {
+        const now = Date.now();
+        if (now - t0 > 6000) return false;
+        return seen ? now - stableSince < 1000 : now - t0 < 1500 || misses < 30;
+      };
+      while (running() && !userScrolled && app.jumpToken === token) {
+        // a cada quadro, antes da pintura: o pulo do Instagram é desfeito sem chegar a aparecer.
+        // Com a janela coberta o Chrome segura os quadros; aí um timer de 50 ms faz o papel.
+        await new Promise((r) => {
+          requestAnimationFrame(r);
+          setTimeout(r, 50);
+        });
+        const sc = scroller();
+        if (!sc) continue;
+        if (last && sc !== last.sc && !(last.sc.isConnected && last.sc.clientHeight > 0)) {
+          // remontou de novo: a lista nova nasce no fim; volta pro lugar da antiga
+          placeLikeOld(sc, last);
+          last = null;
+          misses = 0;
+          stableSince = Date.now();
+        }
+        const el = findRendered(sc, anchor.id);
+        if (!el) {
+          if (++misses < 15) continue; // o Instagram ainda pode estar trocando o contêiner
+          const src = relaySource();
+          const rec = src && src.get(RELAY.messagePrefix + anchor.id);
+          await jumpTo({ id: anchor.id, ts: rec ? +rec.timestamp_ms : Date.now() }, false, false);
+          return;
+        }
+        misses = 0;
+        if (!seen) {
+          seen = true;
+          stableSince = Date.now();
+        }
+        const delta = el.getBoundingClientRect().top - sc.getBoundingClientRect().top - anchor.off;
+        if (Math.abs(delta) > 1) {
+          sc.scrollTop += delta;
+          stableSince = Date.now();
+        }
+        last = { sc, viewTop: viewTopOf(sc), y: sc.getBoundingClientRect().top };
+      }
+    } finally {
+      window.removeEventListener('wheel', onWheel, true);
+    }
+  }
+  window.addEventListener(
+    'click',
+    (e) => {
+      if (internalCancel || remountGuard || !app.pathId || e.button !== 0) return; // com a guarda armada, ela cuida
+      const x = e.target && e.target.closest && e.target.closest(SEL.cancelReply);
+      if (!x || !outsideDialog(x) || x.closest('#iba-root')) return;
+      const sc = scroller();
+      const anchor = sc && scrollAnchor(sc);
+      if (anchor) holdThroughJump(anchor);
+    },
+    true
+  );
+  // Âncora numa mensagem específica, se ela está renderizada e na tela.
+  function anchorOn(el) {
+    const sc = scroller();
+    const id = el && el.isConnected && msgIdOfEl(el);
+    if (!sc || !id) return null;
+    const r = el.getBoundingClientRect();
+    const s = sc.getBoundingClientRect();
+    if (!(r.bottom > s.top && r.top < s.bottom)) return null;
+    return { id, off: r.top - s.top };
+  }
+
+  /* ---------- Responder sem pular (botão no hover da mensagem e tecla R) ---------- */
+  // Abre o nosso próprio modo resposta: uma barra "Respondendo a…" igual à do Instagram (com o ponto
+  // amarelo), sem acionar o modo resposta nativo. O nativo remonta a lista da conversa (que nasce no
+  // fim e trava a página em conversas longas); a nossa barra não mexe em nada. Só no envio o script
+  // ativa a resposta nativa, por baixo de um véu com indicador (sendOwnReply).
+  // target: {id, ts} de qualquer mensagem (um item da fila também serve)
+  function replyWithoutJump(target, el) {
+    if (app.ownSending) return;
+    el = el && el.isConnected ? el : null;
+    if (!el) {
+      const sc = scroller();
+      el = sc && findRendered(sc, target.id);
+    }
+    app.ownReply = { target: { id: target.id, ts: target.ts }, ...replyPreview(target, el) };
+    showReplyBar();
     const box = composerBox();
-    if (box) box.focus();
-    setStatus('Respondendo. Enter envia e a conversa volta pra cá.', null, 5000);
+    if (box) box.focus({ preventScroll: true });
+  }
+  // Textos da barra: nome de quem mandou, tipo/trecho da mensagem e miniatura da mídia.
+  const PREVIEW_LABEL = { reel: 'Reel', post: 'Publicação', story: 'Story', foto: 'Foto', video: 'Vídeo', audio: 'Mensagem de voz', indisponivel: 'Mensagem indisponível', outro: 'Anexo' };
+  function replyPreview(target, el) {
+    const t = readThread();
+    const m = t && t.nodes[t.index.get(target.id)];
+    const mine = !!(m && t.me && String(m.sender_fbid) === t.me);
+    const cl = m ? classify(t.src, m) : { kind: 'outro' };
+    const text = cl.text ? normText(cl.text) : '';
+    const label = text || PREVIEW_LABEL[cl.kind] || 'Mensagem';
+    let thumb = '';
+    if (el && !text) {
+      let best = null;
+      for (const img of el.querySelectorAll('img')) {
+        const r = img.getBoundingClientRect();
+        if (img.naturalWidth && r.width >= 40 && (!best || r.width * r.height > best.a)) best = { src: img.currentSrc || img.src, a: r.width * r.height };
+      }
+      thumb = best ? best.src : '';
+    }
+    return { mine, name: app.partnerName || 'a mensagem', label, thumb };
+  }
+  // Seção da caixa de mensagem: o primeiro ancestral da caixa com a largura toda da conversa.
+  // A barra entra logo antes dela (o mesmo lugar da barra nativa).
+  function composerSection() {
+    const box = composerBox();
+    const sc = scroller();
+    if (!box || !sc) return null;
+    const w = sc.getBoundingClientRect().width;
+    for (let n = box.parentElement; n && n !== document.body; n = n.parentElement) {
+      if (n.getBoundingClientRect().width >= w - 2) return n.parentElement ? n : null;
+    }
+    return null;
+  }
+  // Insere/remove a barra sem a conversa se mexer: a lista encolhe/cresce, e a mensagem do meio
+  // da tela é devolvida ao mesmo lugar na mesma tarefa (antes da pintura).
+  function withAnchorKept(change) {
+    const sc = scroller();
+    const anchor = sc && scrollAnchor(sc);
+    change();
+    if (!anchor) return;
+    const sc2 = scroller();
+    const el = sc2 && findRendered(sc2, anchor.id);
+    if (el) sc2.scrollTop += el.getBoundingClientRect().top - sc2.getBoundingClientRect().top - anchor.off;
+  }
+  function showReplyBar() {
+    const r = app.ownReply;
+    if (!r) return;
+    const sec = composerSection();
+    if (!sec) return;
+    const x = h(
+      'div',
+      { class: 'iba-rb-x', role: 'button', tabindex: '0', 'aria-label': 'Cancelar resposta (Backlog)', onclick: () => cancelOwnReply() },
+      closeIcon()
+    );
+    const bar = h(
+      'div',
+      // estilo pela classe: a cópia estática da tela (véu do envio) tira os ids dos elementos
+      { id: 'iba-replybar', class: 'iba-replybar', title: 'Responder sem pular (Backlog)' },
+      h(
+        'div',
+        { class: 'iba-rb' },
+        h('div', { class: 'iba-rb-txt' }, h('div', { class: 'iba-rb-l1' }, ...(r.mine ? ['Respondendo à sua própria mensagem'] : ['Respondendo a ', h('b', null, r.name)]), h('i', { class: 'iba-rb-dot' })), h('div', { class: 'iba-rb-l2' }, r.label)),
+        h('div', { class: 'iba-rb-end' }, r.thumb ? h('div', { class: 'iba-rb-thumb' }, h('img', { src: r.thumb, alt: '' })) : '', x)
+      )
+    );
+    // linha de cima com 1 pixel físico, como a da barra nativa
+    bar.style.setProperty('--iba-hair', `${1 / (window.devicePixelRatio || 1)}px`);
+    withAnchorKept(() => {
+      document.getElementById('iba-replybar')?.remove();
+      sec.parentElement.insertBefore(bar, sec);
+    });
+  }
+  function hideReplyBar() {
+    const bar = document.getElementById('iba-replybar');
+    if (bar) withAnchorKept(() => bar.remove());
+  }
+  function cancelOwnReply() {
+    if (app.ownSending) return;
+    app.ownReply = null;
+    hideReplyBar();
+  }
+  // Mantém a barra na tela (o React pode recriar a seção da caixa de mensagem).
+  function ensureReplyBar() {
+    if (!app.ownReply || app.ownSending) return;
+    const bar = document.getElementById('iba-replybar');
+    const sec = composerSection();
+    if (!bar || !bar.isConnected || (sec && bar.nextElementSibling !== sec)) showReplyBar();
+  }
+  // Ícone X igual ao da barra nativa (montado por DOM: o Instagram usa Trusted Types, sem innerHTML).
+  function closeIcon() {
+    const NS = 'http://www.w3.org/2000/svg';
+    const el = (tag, attrs) => {
+      const n = document.createElementNS(NS, tag);
+      for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+      return n;
+    };
+    const stroke = { fill: 'none', stroke: 'currentColor', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'stroke-width': '3' };
+    const svg = el('svg', { fill: 'currentColor', height: '12', width: '12', viewBox: '0 0 24 24', 'aria-hidden': 'true' });
+    svg.append(el('polyline', { ...stroke, points: '20.643 3.357 12 12 3.353 20.647' }), el('line', { ...stroke, x1: '20.649', x2: '3.354', y1: '20.649', y2: '3.354' }));
+    return svg;
+  }
+
+  // Envio com a nossa barra aberta: guarda o texto, ativa a resposta nativa na mensagem, reescreve o
+  // texto, confere e envia. Tudo por baixo de um véu (cópia estática da tela + indicador), porque a
+  // resposta nativa remonta a lista duas vezes (ao abrir e ao enviar) e trava a página em conversas
+  // longas. A conversa volta exatamente pra onde estava.
+  async function sendOwnReply() {
+    const r = app.ownReply;
+    let box = composerBox();
+    if (!r || app.ownSending || !box) return;
+    const text = lineText(box.innerText);
+    if (!text) return;
+    app.ownSending = true;
+    const sc = scroller();
+    const anchor = sc && scrollAnchor(sc);
+    await showBusy('Enviando…', dmRect());
+    let ok = false;
+    try {
+      if (!(await clearComposer(box))) {
+        setStatus('Não foi possível preparar a resposta; nada foi enviado.', null, 5000);
+        return;
+      }
+      document.getElementById('iba-replybar')?.remove(); // a barra nativa ocupa o lugar dela
+      const filled = await fillReply(r.target, text, () => anchor && holdThroughJump(anchor));
+      if (!filled) {
+        await restoreDraft(text);
+        return;
+      }
+      if (anchor) holdThroughJump(anchor); // enviar (ou cancelar no ensaio) remonta a lista de novo
+      if (dryRun()) {
+        await clearComposer(composerBox());
+        await cancelReplyMode();
+        const lines = text.split('\n').length;
+        setStatus(`🧪 Teste: resposta "${trunc(text.replace(/\n/g, ' ⏎ '), 40)}"${lines > 1 ? ` (${lines} linhas)` : ''} montada e conferida, mas não enviada.`, null, 6000);
+        ok = true;
+      } else {
+        const sentAt = Date.now();
+        clickSend(composerBox());
+        ok = true;
+        waitHandled({ id: r.target.id, mids: [r.target.id] }, 'reply', sentAt)
+          .then((seen) => {
+            if (!seen) setStatus('Resposta enviada, mas ainda não apareceu na conversa. Confira.', null, 5000);
+          })
+          .catch(() => {});
+      }
+      // espera a lista nova assentar (o ajuste fino dura 1 s depois que a página volta a responder)
+      await sleep(250);
+      for (let i = 0; i < 40 && realOnes(SEL.cancelReply).length; i++) await sleep(100);
+      await sleep(900);
+    } finally {
+      app.ownSending = false;
+      if (ok) {
+        app.ownReply = null;
+        const b = composerBox();
+        if (b && document.activeElement === b) b.blur(); // libera os atalhos (F etc.)
+      } else showReplyBar();
+      await hideBusy();
+    }
+  }
+  // Área da conversa (lista + caixa de mensagem), onde fica a sombra e o indicador do envio.
+  function dmRect() {
+    const sc = scroller();
+    if (!sc) return null;
+    const s = sc.getBoundingClientRect();
+    const sec = composerSection();
+    const bottom = sec ? sec.getBoundingClientRect().bottom : s.bottom;
+    return { left: s.left, top: s.top, width: s.width, height: bottom - s.top };
+  }
+  // Devolve o texto à caixa (falha no envio, ou troca pra resposta nativa): nada se perde.
+  // keepReply: mantém o modo resposta nativo que estiver ativo.
+  async function restoreDraft(text, keepReply) {
+    if (!keepReply && realOnes(SEL.cancelReply).length) await cancelReplyMode();
+    const box = composerBox();
+    if (!box) return;
+    box.focus({ preventScroll: true });
+    text.split('\n').forEach((line, i) => {
+      if (i > 0) box.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertLineBreak', bubbles: true, cancelable: true }));
+      document.execCommand('insertText', false, line);
+    });
+  }
+  function clickSend(box) {
+    const send = realOnes(SEL.sendBtn).find((b) => visible(b) && outsideDialog(b));
+    if (send) send.click();
+    else if (box) box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
+  }
+
+  // Enter (sem Shift) ou o botão Enviar com a nossa barra aberta: o envio passa pelo sendOwnReply.
+  // Outros botões da caixa (foto, áudio, GIF, curtir) passam pelo switchToNativeReply.
+  window.addEventListener(
+    'keydown',
+    (e) => {
+      if (app.ownSending) {
+        // durante o envio o teclado fica parado (a caixa está sendo reescrita)
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        return;
+      }
+      if (!app.ownReply || e.isComposing) return;
+      const t = e.target;
+      if (!t || !t.closest || !t.closest(SEL.composer) || !outsideDialog(t) || t.closest('#iba-root')) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        cancelOwnReply();
+      } else if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        sendOwnReply();
+      }
+    },
+    true
+  );
+  window.addEventListener(
+    'click',
+    (e) => {
+      if (!app.ownReply || app.ownSending || !e.isTrusted) return;
+      const t = e.target;
+      if (!t || !t.closest || !outsideDialog(t) || t.closest('#iba-root, .iba-replybar')) return;
+      if (t.closest(SEL.sendBtn)) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        sendOwnReply();
+        return;
+      }
+      const sec = composerSection();
+      const btn = t.closest('[role="button"], button, input[type="file"]');
+      if (!sec || !btn || !sec.contains(btn)) return;
+      const label = btn.getAttribute('aria-label') || btn.querySelector('[aria-label]')?.getAttribute('aria-label') || '';
+      if (/emoji/i.test(label)) return; // o emoji só entra no texto
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      switchToNativeReply(label);
+    },
+    true
+  );
+
+  // Foto, áudio, GIF ou curtir com a nossa barra aberta: isso não passa pela caixa de texto, então é
+  // o modo resposta do próprio Instagram que precisa estar ativo. O script troca pra ele por baixo do
+  // véu (guardando o texto que estiver na caixa) e refaz o clique no mesmo botão. Daí em diante, a
+  // guarda de remontagem segura a conversa quando a resposta nativa terminar (envio ou X).
+  async function switchToNativeReply(label) {
+    const r = app.ownReply;
+    if (!r || app.ownSending) return;
+    app.ownSending = true;
+    let box = composerBox();
+    const text = box ? lineText(box.innerText) : '';
+    const guard = armRemountGuard();
+    guard.frozen = true; // a posição guardada é a de agora, não a de algum pulo durante a troca
+    await showBusy('Um instante…', dmRect());
+    let active = false;
+    try {
+      if (text && !(await clearComposer(box))) {
+        setStatus('Não foi possível preparar a resposta.', null, 4000);
+        return;
+      }
+      document.getElementById('iba-replybar')?.remove();
+      const el = await ensureRendered(r.target);
+      const replyBtn = el && messageAction(el, SEL.replyBtn);
+      if (!replyBtn) {
+        setStatus('Botão Responder desta mensagem não encontrado.', null, 4000);
+        if (text) await restoreDraft(text);
+        return;
+      }
+      replyBtn.click();
+      for (let i = 0; i < 30 && !realOnes(SEL.cancelReply).length; i++) await sleep(100);
+      active = realOnes(SEL.cancelReply).length > 0;
+      if (text) await restoreDraft(text, true);
+    } finally {
+      app.ownSending = false;
+      if (active) {
+        app.ownReply = null;
+        // o mesmo botão, na caixa do modo resposta (o clique original ainda vale como gesto do usuário)
+        const sec = composerSection();
+        const target = sec && label ? [...sec.querySelectorAll('[aria-label]')].find((n) => n.getAttribute('aria-label') === label) : null;
+        const clickable = target && (target.closest('[role="button"], button') || target);
+        if (clickable) clickable.click();
+        setTimeout(() => remountGuard === guard && guard.unfreeze(), 1200);
+      } else {
+        disarmRemountGuard();
+        showReplyBar();
+      }
+      hideBusy();
+    }
+  }
+
+  // Guarda de remontagem: enquanto o modo resposta nativo estiver ativo, guarda onde a conversa está
+  // (atualizando a cada rolagem). Quando o Instagram remonta a lista (ao entrar e ao sair do modo
+  // resposta), devolve a lista nova pra esse lugar antes da pintura, como holdThroughJump. Desarma
+  // sozinha quando o modo resposta termina (ou depois de 15 min).
+  let remountGuard = null;
+  function armRemountGuard() {
+    disarmRemountGuard();
+    const g = { sc: null, anchor: null, viewTop: 0, y: 0, frozen: false, timer: 0 };
+    const snap = () => {
+      const sc = scroller();
+      if (!sc) return;
+      g.sc = sc;
+      g.anchor = scrollAnchor(sc) || g.anchor;
+      g.viewTop = viewTopOf(sc);
+      g.y = sc.getBoundingClientRect().top;
+    };
+    snap();
+    g.onScroll = () => {
+      if (g.frozen) return;
+      clearTimeout(g.timer);
+      g.timer = setTimeout(snap, 120);
+    };
+    document.addEventListener('scroll', g.onScroll, true);
+    g.unfreeze = () => {
+      g.frozen = false;
+      snap();
+    };
+    g.mo = new MutationObserver(() => {
+      if (!g.sc) return;
+      const remounted = !(g.sc.isConnected && g.sc.clientHeight > 0);
+      // fim do modo resposta: o X nativo sumiu (guardado por referência, pra não varrer a página toda hora)
+      let ended = false;
+      if (!g.cancelEl) g.cancelEl = realOnes(SEL.cancelReply)[0] || null;
+      else if (!g.cancelEl.isConnected) {
+        g.cancelEl = realOnes(SEL.cancelReply)[0] || null;
+        ended = !g.cancelEl;
+      }
+      if (!remounted && !ended) return;
+      const anchor = g.anchor;
+      if (remounted) {
+        const old = g.sc;
+        app.sc = null;
+        const sc = scroller();
+        if (!sc || sc === old) return;
+        placeLikeOld(sc, g);
+        g.sc = sc;
+      } else if (anchor) {
+        // saiu do modo resposta sem remontar (conversa curta): a barra some e a lista muda de altura
+        const el = findRendered(g.sc, anchor.id);
+        if (el) g.sc.scrollTop += el.getBoundingClientRect().top - g.sc.getBoundingClientRect().top - anchor.off;
+      }
+      if (ended) disarmRemountGuard();
+      if (anchor)
+        keepAnchor(anchor).then(() => {
+          if (remountGuard === g && !g.frozen) snap();
+        });
+    });
+    g.mo.observe(document.body, { childList: true, subtree: true });
+    g.expire = setTimeout(() => remountGuard === g && disarmRemountGuard(), 15 * 60 * 1000);
+    remountGuard = g;
+    return g;
+  }
+  function disarmRemountGuard() {
+    const g = remountGuard;
+    if (!g) return;
+    remountGuard = null;
+    g.mo.disconnect();
+    document.removeEventListener('scroll', g.onScroll, true);
+    clearTimeout(g.timer);
+    clearTimeout(g.expire);
   }
   async function actReply() {
     const cur = currentItem();
@@ -1138,32 +1631,16 @@
     return null;
   }
 
-  // Depois que o usuário envia (Enter ou botão Enviar), volta pra mensagem respondida com
-  // "Responder sem pular", ou pro item atual se ele estava na tela ("Voltar ao item depois de enviar").
+  // Envio comum (Enter ou botão Enviar, sem a nossa barra de resposta): com "Voltar ao item depois de
+  // enviar" ligado e o item atual na tela, segura a conversa nele (sem pular pro fim e voltar).
+  // O envio com a nossa barra aberta é tratado por sendOwnReply.
   function onUserSend() {
-    if (!app.pathId) return;
-    const armed = app.replyArmed && Date.now() - app.replyArmed.at < 30 * 60 * 1000 ? app.replyArmed : null;
-    let target = armed ? armed.target : null;
-    if (!target) {
-      if (!app.st || !app.st.startConfirmed || !app.st.settings.holdOnSend) return;
-      const cur = currentItem();
-      const sc = scroller();
-      const el = cur && sc && findRendered(sc, cur.id);
-      if (!el) return;
-      const r = el.getBoundingClientRect();
-      const s = sc.getBoundingClientRect();
-      if (!(r.bottom > s.top && r.top < s.bottom)) return; // o item não estava na tela
-      target = cur;
-    }
-    app.replyArmed = null;
-    const isCurrent = app.st && target.id === app.st.currentId;
-    setTimeout(async () => {
-      await jumpTo(target, false, isCurrent);
-      if (armed && !app.viewerActive) {
-        const box = composerBox();
-        if (box && document.activeElement === box) box.blur(); // libera os atalhos (F etc.)
-      }
-    }, 250);
+    if (!app.pathId || app.ownReply || app.ownSending || remountGuard) return;
+    if (!app.st || !app.st.startConfirmed || !app.st.settings.holdOnSend) return;
+    const cur = currentItem();
+    const sc = scroller();
+    const anchor = anchorOn(cur && sc && findRendered(sc, cur.id));
+    if (anchor) holdThroughJump(anchor);
   }
   window.addEventListener(
     'keydown',
@@ -1209,9 +1686,10 @@
       .map((l) => l.replace(/\s+/g, ' ').trim())
       .filter(Boolean)
       .join('\n');
-  async function sendReply(item, text) {
-    text = lineText(text);
-    if (!text) return false;
+  // Abre a resposta nativa na mensagem e escreve o texto (já em linhas, via lineText), conferindo
+  // que a caixa ficou exatamente com ele. Devolve a caixa, ou false (nesse caso nada sobra: a caixa é
+  // limpa e o modo resposta, cancelado). beforeClick roda logo antes do clique em Responder.
+  async function fillReply(item, text, beforeClick) {
     const el = await ensureRendered(item);
     const btn = el && messageAction(el, SEL.replyBtn);
     if (!btn) {
@@ -1223,6 +1701,7 @@
       setStatus('A caixa de mensagem da DM já tem um rascunho. Envie ou apague antes.', null, 6000);
       return false;
     }
+    if (beforeClick) beforeClick();
     btn.click();
     await sleep(200);
     box = composerBox();
@@ -1231,7 +1710,7 @@
       setStatus('Caixa de mensagem não encontrada.', null, 4000);
       return false;
     }
-    box.focus();
+    box.focus({ preventScroll: true });
     // linha a linha; entre elas, uma quebra de linha (o mesmo que Shift+Enter no Instagram)
     text.split('\n').forEach((line, i) => {
       if (i > 0) box.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertLineBreak', bubbles: true, cancelable: true }));
@@ -1246,6 +1725,13 @@
       setStatus(cleared ? 'Algo deu errado ao montar a resposta; nada foi enviado.' : '⚠️ Nada foi enviado, mas sobrou texto na caixa de mensagem. Apague à mão.', null, 7000);
       return false;
     }
+    return box;
+  }
+  async function sendReply(item, text) {
+    text = lineText(text);
+    if (!text) return false;
+    const box = await fillReply(item, text);
+    if (!box) return false;
     if (dryRun()) {
       const cleared = await clearComposer(box);
       await cancelReplyMode();
@@ -1535,12 +2021,13 @@
     }
     return { canvas: c, rect: r };
   }
-  function showBusy(label) {
+  // area: retângulo que ganha a sombra e o indicador no centro (padrão: o cartão do visualizador)
+  function showBusy(label, area) {
     hideBusy(true);
     const ov = h('div', { id: 'iba-busy' });
     for (const type of ['mousedown', 'mouseup', 'click', 'pointerdown', 'pointerup', 'wheel']) ov.addEventListener(type, (e) => (e.preventDefault(), e.stopPropagation()));
-    const d = viewerDialog();
-    const rect = d && cardRect(d);
+    const d = area ? null : viewerDialog();
+    const rect = area || (d && cardRect(d));
     let snapshot = null;
     try {
       snapshot = snapshotPage();
@@ -1874,14 +2361,24 @@
   }
 
   // Ao abrir a conversa: carrega o histórico até o item atual e pula pra ele.
+  // Abre sempre no primeiro item pendente da fila (não no último que estava selecionado);
+  // com tudo feito, fica no item atual.
   async function resume() {
     if (!app.st || !app.st.startConfirmed) return;
-    const q = queue();
-    const cur = currentItem(q);
+    const firstPending = () => queue().find((x) => !isDone(x));
+    const select = (it) => {
+      if (it && app.st.currentId !== it.id) {
+        app.st.currentId = it.id;
+        saveState();
+      }
+    };
+    select(firstPending());
+    const cur = currentItem();
     let target = cur ? cur.ts : app.st.startTs;
     if (!app.sorted.length) target = app.st.startTs;
     const t = readThread();
     if (t && t.hasMore && t.oldestTs > target) await loadHistory(target - 1, 'Retomando de onde você parou');
+    select(firstPending()); // o histórico carregado pode ter atualizado o que já foi respondido
     render();
     const c2 = currentItem();
     if (c2) jumpTo(c2);
@@ -1894,6 +2391,12 @@
     try {
       const m = location.pathname.match(SEL.threadPath);
       const pathId = m ? m[1] : null;
+      // saiu da conversa: a barra "Respondendo a…" do Responder sem pular não vai junto
+      if (app.ownReply && pathId !== app.pathId && !app.ownSending) {
+        app.ownReply = null;
+        document.getElementById('iba-replybar')?.remove();
+      }
+      if (remountGuard && pathId !== app.pathId) disarmRemountGuard();
       // pílula na barra do topo: acompanha o lugar dos ícones (barra carregando, painel ⓘ aberto…)
       const pillRoot = isPillView() && !collapseAnimating && document.getElementById('iba-root');
       if (pillRoot && pillRoot.firstElementChild) applyPos(pillRoot);
@@ -1955,6 +2458,7 @@
       if (!app.loading) refreshFrom(readThread());
       ensureHighlight();
       ensureHoverButtons();
+      ensureReplyBar();
       render(true);
     } catch (e) {
       log('Erro no ciclo', e);
@@ -2131,6 +2635,18 @@
 .iba-rsp{position:relative;opacity:1!important}
 [data-iba-reply] [role="button"]{opacity:1!important}
 .iba-rsp::after{content:'';position:absolute;top:2px;right:2px;width:6px;height:6px;border-radius:50%;background:#ffd60a;pointer-events:none}
+/* barra "Respondendo a…" do Responder sem pular: medidas copiadas da barra nativa do Instagram */
+.iba-replybar{flex-shrink:0;align-self:stretch}
+.iba-replybar .iba-rb{display:flex;justify-content:space-between;align-items:stretch;margin-top:8px;padding:16px 16px 4px;background:rgb(12,16,20);border-top:var(--iba-hair,1px) solid #262626;color:#f5f5f5;font:400 15px/18px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+.iba-replybar .iba-rb-txt{display:flex;flex-direction:column;height:32px;min-width:0;padding-right:12px}
+.iba-replybar .iba-rb-l1{margin-top:-4px;font-size:14px;line-height:18px;white-space:nowrap}
+.iba-replybar .iba-rb-l1 b{font-weight:600}
+.iba-replybar .iba-rb-dot{display:inline-block;width:6px;height:6px;margin:0 0 2px 6px;border-radius:50%;background:#ffd60a;vertical-align:middle}
+.iba-replybar .iba-rb-l2{margin-top:3px;font-size:13px;line-height:16px;color:rgb(176,179,184);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.iba-replybar .iba-rb-end{display:flex;align-items:flex-start;flex-shrink:0}
+.iba-replybar .iba-rb-thumb{width:32px;height:32px;border-radius:4px;overflow:hidden}
+.iba-replybar .iba-rb-thumb img{width:32px;height:32px;object-fit:cover;display:block}
+.iba-replybar .iba-rb-x{display:flex;align-items:center;justify-content:center;width:28px;height:32px;box-sizing:border-box;padding:8px;margin-left:8px;cursor:pointer;color:#f5f5f5}
 .iba-viewer{width:300px}
 #iba-confirm{position:fixed;inset:0;z-index:2147483600;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;font:13px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#f5f5f5}
 #iba-confirm *{box-sizing:border-box}
