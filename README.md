@@ -36,7 +36,7 @@ Os atalhos não funcionam enquanto você digita na caixa de mensagem.
 
 Também vale saber:
 - **Responder sem pular:** no hover de qualquer mensagem, o Responder com **ponto amarelo** abre a barra "Respondendo a…" sem a conversa sair do lugar. O X (ou `Esc`) fecha a barra. Ao enviar, aparece um indicador "Enviando…" por um instante, e a conversa continua onde estava. Foto, áudio ou GIF com a barra aberta também saem como resposta.
-- **Visualizador:** com um post ou reel aberto (clicando na mídia ou com `O`), um painel ao lado deixa reagir, responder e ir pro próximo item sem voltar pra DM.
+- **Visualizador:** com um post ou reel aberto (clicando na mídia ou com `O`), um painel ao lado deixa reagir, responder e ir pro próximo item sem voltar pra DM. Vídeos ganham barra de progresso (clique ou arraste; `←`/`→` pulam 5 s) e velocidade de 0,5× a 2×, que fica salva pros próximos.
 - **Filtros e Opções**, no painel, escolhem os tipos de item da fila e ajustam o comportamento.
 - Ao abrir a conversa, o script rola até o item atual pra carregar o histórico. Em backlogs longos isso leva alguns segundos (`Esc` cancela).
 - O progresso fica salvo no seu navegador. Em Opções dá pra fazer backup.

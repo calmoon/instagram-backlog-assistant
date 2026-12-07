@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram DM Backlog Assistant
 // @namespace    ig-backlog-assistant
-// @version      2.1.0
+// @version      2.2.0
 // @description  Fila dos compartilhamentos recebidos numa DM, do mais antigo pro mais novo, com pulo instantâneo, destaque, progresso salvo e resposta rápida pelo visualizador. Só age no Instagram quando você aciona um botão ou atalho do painel.
 // @homepageURL  https://github.com/calmoon/instagram-backlog-assistant
 // @supportURL   https://github.com/calmoon/instagram-backlog-assistant/issues
@@ -122,7 +122,7 @@
     video: { label: 'Vídeo', plural: 'Vídeos', icon: '🎥', def: true },
     link: { label: 'Link', plural: 'Links', icon: '🔗', def: true },
     outro: { label: 'Perfil/outro', plural: 'Perfis/outros', icon: '👤', def: true },
-    indisponivel: { label: 'Indisponível', plural: 'Indisponíveis', icon: '⚠️', def: true },
+    indisponivel: { label: 'Indisponível', plural: 'Indisponíveis', icon: '⚠️', def: false },
     texto: { label: 'Texto', plural: 'Textos', icon: '💬', def: false, attach: true },
     audio: { label: 'Áudio', plural: 'Áudios', icon: '🎤', def: false, attach: true },
   };
@@ -1858,6 +1858,140 @@
     app.viewerFlag = false;
     return !viewerDialog();
   }
+  /* ---------- controles de vídeo no visualizador ----------
+   * O vídeo do visualizador não tem barra de progresso nem velocidade. Este bloco põe por cima da parte
+   * de baixo do vídeo (à esquerda do botão de volume do Instagram): tempo, barra de progresso clicável
+   * e arrastável, e um seletor de velocidade (lembrado pros próximos vídeos). ←/→ voltam/avançam 5 s. */
+  const VIDEO_RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+  const rateLabel = (r) => `${String(r).replace('.', ',')}×`;
+  const fmtClock = (s) => {
+    s = Math.max(0, Math.floor(s || 0));
+    return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  };
+  function viewerVideo() {
+    const d = viewerDialog();
+    const m = d && largestMedia(d);
+    return m && m.tagName === 'VIDEO' && isShown(m) && isFinite(m.duration) && m.duration > 0 ? m : null;
+  }
+  const wantedRate = () => app.prefs.videoRate || 1;
+  let vctl = null; // {el, bar, rail, fill, knob, time, rateBtn, menu, video, dragging, raf, shown}
+  function ensureVideoControls() {
+    const v = app.viewerActive && !app.viewerBusy ? viewerVideo() : null;
+    if (!v) return removeVideoControls();
+    if (!vctl) buildVideoControls();
+    vctl.video = v;
+    if (!vctl.raf) vctl.raf = requestAnimationFrame(videoFrame);
+  }
+  function removeVideoControls() {
+    if (!vctl) return;
+    cancelAnimationFrame(vctl.raf);
+    vctl.el.remove();
+    vctl = null;
+  }
+  function buildVideoControls() {
+    const fill = h('i', { class: 'iba-vc-fill' });
+    const knob = h('b', { class: 'iba-vc-knob' });
+    const rail = h('div', { class: 'iba-vc-rail' }, fill, knob);
+    const track = h('div', { class: 'iba-vc-track', title: 'Clique ou arraste pra ir a outro ponto (←/→: 5 s)' }, rail);
+    const time = h('span', { class: 'iba-vc-time' }, '0:00 / 0:00');
+    const menu = h(
+      'div',
+      { class: 'iba-vc-menu' },
+      ...VIDEO_RATES.map((r) => h('button', { 'data-rate': String(r), onclick: () => setVideoRate(r) }, rateLabel(r)))
+    );
+    menu.hidden = true;
+    const rateBtn = h('button', { class: 'iba-vc-rate', title: 'Velocidade', onclick: () => (menu.hidden = !menu.hidden) }, rateLabel(wantedRate()));
+    const bar = h('div', { class: 'iba-vc-bar' }, time, track, h('div', { class: 'iba-vc-ratewrap' }, rateBtn, menu));
+    const el = h('div', { id: 'iba-vctl' }, h('div', { class: 'iba-vc-shade' }), bar);
+    // cliques aqui não chegam ao Instagram (o modal fecharia com "clique fora", ou o vídeo pausaria)
+    for (const type of ['mousedown', 'mouseup', 'click', 'dblclick', 'pointerdown', 'pointerup', 'wheel']) el.addEventListener(type, (e) => e.stopPropagation());
+    const seekAt = (x) => {
+      const v = vctl && vctl.video;
+      if (!v) return;
+      const r = rail.getBoundingClientRect();
+      const f = Math.min(1, Math.max(0, (x - r.left) / r.width));
+      v.currentTime = f * v.duration;
+      paintVideoControls(true);
+    };
+    track.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      try {
+        track.setPointerCapture(e.pointerId); // o arraste continua mesmo saindo da barra
+      } catch (err) {
+        /* ponteiro sem captura: o clique ainda funciona */
+      }
+      vctl.dragging = true;
+      track.classList.add('drag');
+      seekAt(e.clientX);
+    });
+    track.addEventListener('pointermove', (e) => vctl && vctl.dragging && seekAt(e.clientX));
+    const endDrag = () => {
+      if (!vctl) return;
+      vctl.dragging = false;
+      track.classList.remove('drag');
+    };
+    track.addEventListener('pointerup', endDrag);
+    track.addEventListener('pointercancel', endDrag);
+    document.body.appendChild(el);
+    vctl = { el, bar, rail, fill, knob, time, rateBtn, menu, video: null, dragging: false, raf: 0, lastSec: -1 };
+  }
+  // Menu de velocidade fecha ao clicar fora dele.
+  document.addEventListener(
+    'pointerdown',
+    (e) => {
+      if (vctl && !vctl.menu.hidden && !(e.target.closest && e.target.closest('.iba-vc-ratewrap'))) vctl.menu.hidden = true;
+    },
+    true
+  );
+  function setVideoRate(r) {
+    app.prefs.videoRate = r;
+    savePrefs();
+    if (vctl) {
+      vctl.menu.hidden = true;
+      vctl.rateBtn.textContent = rateLabel(r);
+      if (vctl.video) vctl.video.playbackRate = r;
+      paintVideoControls(true);
+    }
+  }
+  function seekVideoBy(sec) {
+    const v = vctl && vctl.video;
+    if (!v) return false;
+    v.currentTime = Math.min(v.duration, Math.max(0, v.currentTime + sec));
+    paintVideoControls(true);
+    return true;
+  }
+  function paintVideoControls(force) {
+    const v = vctl.video;
+    const f = v.duration ? v.currentTime / v.duration : 0;
+    vctl.fill.style.width = `${f * 100}%`;
+    vctl.knob.style.left = `${f * 100}%`;
+    const sec = Math.floor(v.currentTime);
+    if (force || sec !== vctl.lastSec) {
+      vctl.lastSec = sec;
+      vctl.time.textContent = `${fmtClock(v.currentTime)} / ${fmtClock(v.duration)}`;
+      for (const b of vctl.menu.children) b.classList.toggle('on', +b.dataset.rate === wantedRate());
+    }
+  }
+  // A cada quadro: acompanha o vídeo (posição na tela, progresso) e mantém a velocidade escolhida
+  // (o Instagram volta pra 1× quando troca de vídeo).
+  function videoFrame() {
+    if (!vctl) return;
+    vctl.raf = requestAnimationFrame(videoFrame);
+    let v = vctl.video;
+    if (!v || !v.isConnected) v = vctl.video = viewerVideo();
+    if (!v) return removeVideoControls();
+    if (Math.abs(v.playbackRate - wantedRate()) > 0.01) v.playbackRate = wantedRate();
+    const r = v.getBoundingClientRect();
+    const st = vctl.el.style;
+    const h64 = 64;
+    st.left = `${r.left}px`;
+    st.top = `${r.bottom - h64}px`;
+    st.width = `${r.width}px`;
+    st.height = `${h64}px`;
+    paintVideoControls(false);
+  }
+
   /* ---------- véu de carregamento do visualizador ----------
    * Enquanto o script fecha o modal, age na DM e reabre, cobre a tela com um véu escuro que mantém
    * o quadro atual da mídia congelado no lugar (num <canvas>), com um indicador por cima. */
@@ -1904,7 +2038,7 @@
   // com os vídeos trocados pelo quadro atual. Fica idêntico à tela e cobre tudo enquanto o script age.
   const SNAP_SKIP = /^(SCRIPT|STYLE|LINK|NOSCRIPT|TEMPLATE|IFRAME|AUDIO|OBJECT|EMBED)$/;
   function snapshotPage() {
-    const ours = (el) => el.id === 'iba-root' || el.id === 'iba-busy' || el.id === 'iba-style';
+    const ours = (el) => el.id === 'iba-root' || el.id === 'iba-busy' || el.id === 'iba-style' || el.id === 'iba-vctl';
     const pathOf = (el) => {
       const p = [];
       for (let n = el; n && n !== document.body; n = n.parentElement) p.unshift(Array.prototype.indexOf.call(n.parentElement.children, n));
@@ -2091,6 +2225,7 @@
   async function viewerTask(label, work) {
     if (app.viewerBusy) return undefined;
     app.viewerBusy = true;
+    removeVideoControls(); // volta sozinho com o próximo vídeo
     await showBusy(label);
     try {
       await closeViewer();
@@ -2412,9 +2547,11 @@
       }
       if (viewerNow) {
         if (!app.loading) refreshFrom(readThread()); // ex.: "Você respondeu/reagiu" aparece no cartão
+        ensureVideoControls();
         render(true);
         return;
       }
+      removeVideoControls();
       // URL de post/reel com a conversa ainda montada por baixo: o modal está abrindo/fechando, espera
       if (!pathId && app.pathId && SEL.viewerPath.test(location.pathname) && realOnes(SEL.message).length) return;
       if (!pathId) {
@@ -2492,6 +2629,7 @@
     viewer: [
       ['1–6', 'reagir', null],
       ['R', 'responder', focusReply],
+      ['←→', '±5 s no vídeo', null],
       ['Esc', 'fechar', null],
     ],
   };
@@ -2515,6 +2653,14 @@
     if (document.getElementById('iba-confirm')) return; // diálogo de "sair da conversa" aberto
     const t = e.target;
     if (t && t.closest && t.closest(SEL.typing)) return;
+    // no visualizador, ←/→ voltam/avançam 5 s no vídeo
+    if (app.viewerActive && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+      if (seekVideoBy(e.key === 'ArrowLeft' ? -5 : 5)) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+      return;
+    }
     // Proteção contra digitação fora de um campo de texto: tecla logo depois de outra é digitação,
     // e um atalho só roda se nenhuma outra tecla vier em seguida (senão "comum" desfaria, "4" reagiria…).
     const now = Date.now();
@@ -2635,6 +2781,25 @@
 .iba-rsp{position:relative;opacity:1!important}
 [data-iba-reply] [role="button"]{opacity:1!important}
 .iba-rsp::after{content:'';position:absolute;top:2px;right:2px;width:6px;height:6px;border-radius:50%;background:#ffd60a;pointer-events:none}
+/* controles de vídeo no visualizador: sobre a parte de baixo do vídeo, à esquerda do botão de volume */
+#iba-vctl{position:fixed;z-index:2147482400;pointer-events:none;font:600 12px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#fff;user-select:none}
+#iba-vctl .iba-vc-shade{position:absolute;inset:0;background:linear-gradient(rgba(0,0,0,0),rgba(0,0,0,.45))}
+#iba-vctl .iba-vc-bar{position:absolute;left:12px;right:52px;bottom:12px;height:28px;display:flex;align-items:center;gap:10px;pointer-events:auto;text-shadow:0 1px 3px rgba(0,0,0,.6)}
+#iba-vctl .iba-vc-time{font-variant-numeric:tabular-nums;white-space:nowrap}
+#iba-vctl .iba-vc-track{flex:1;height:28px;display:flex;align-items:center;cursor:pointer;touch-action:none}
+#iba-vctl .iba-vc-rail{position:relative;flex:1;height:4px;border-radius:2px;background:rgba(255,255,255,.35);transition:height .12s}
+#iba-vctl .iba-vc-track:hover .iba-vc-rail,#iba-vctl .iba-vc-track.drag .iba-vc-rail{height:6px}
+#iba-vctl .iba-vc-fill{position:absolute;left:0;top:0;bottom:0;background:#fff;border-radius:inherit}
+#iba-vctl .iba-vc-knob{position:absolute;top:50%;width:12px;height:12px;margin:-6px 0 0 -6px;border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.5);transform:scale(0);transition:transform .12s}
+#iba-vctl .iba-vc-track:hover .iba-vc-knob,#iba-vctl .iba-vc-track.drag .iba-vc-knob{transform:scale(1)}
+#iba-vctl .iba-vc-ratewrap{position:relative}
+#iba-vctl .iba-vc-rate{min-width:40px;padding:6px 9px;border:0;border-radius:12px;background:rgba(0,0,0,.45);color:#fff;font:700 12px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;cursor:pointer;text-shadow:none}
+#iba-vctl .iba-vc-rate:hover{background:rgba(0,0,0,.7)}
+#iba-vctl .iba-vc-menu{position:absolute;right:0;bottom:34px;display:flex;flex-direction:column;min-width:76px;padding:4px;border-radius:10px;background:#262626;box-shadow:0 6px 20px rgba(0,0,0,.5);text-shadow:none}
+#iba-vctl .iba-vc-menu[hidden]{display:none}
+#iba-vctl .iba-vc-menu button{padding:8px 10px;border:0;border-radius:6px;background:none;color:#f5f5f5;font:600 13px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;text-align:left;cursor:pointer}
+#iba-vctl .iba-vc-menu button:hover{background:#363636}
+#iba-vctl .iba-vc-menu button.on{color:#4cb5f9}
 /* barra "Respondendo a…" do Responder sem pular: medidas copiadas da barra nativa do Instagram */
 .iba-replybar{flex-shrink:0;align-self:stretch}
 .iba-replybar .iba-rb{display:flex;justify-content:space-between;align-items:stretch;margin-top:8px;padding:16px 16px 4px;background:rgb(12,16,20);border-top:var(--iba-hair,1px) solid #262626;color:#f5f5f5;font:400 15px/18px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
