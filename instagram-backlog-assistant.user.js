@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram DM Backlog Assistant
 // @namespace    ig-backlog-assistant
-// @version      2.3.0
+// @version      2.3.1
 // @description  Fila dos compartilhamentos recebidos numa DM, do mais antigo pro mais novo, com pulo instantâneo, destaque, progresso salvo e resposta rápida pelo visualizador. Só age no Instagram quando você aciona um botão ou atalho do painel.
 // @homepageURL  https://github.com/calmoon/instagram-backlog-assistant
 // @supportURL   https://github.com/calmoon/instagram-backlog-assistant/issues
@@ -1441,7 +1441,8 @@
         if (sc && sc !== old) placeLikeOld(sc, pos);
       });
       mo.observe(document.body, { childList: true, subtree: true });
-      setTimeout(() => mo.disconnect(), 1500);
+      // em conversas longas o Instagram leva vários segundos pra montar a lista nova
+      setTimeout(() => mo.disconnect(), 8000);
     }
     return keepAnchor(anchor);
   }
@@ -1476,17 +1477,18 @@
     const onWheel = () => (userScrolled = true);
     window.addEventListener('wheel', onWheel, { capture: true, passive: true });
     try {
-      // Segura até a conversa ficar 1 s sem precisar de correção (no máximo 6 s). Em conversas longas,
-      // montar a lista nova trava a página por ~1,5 s; a barra "Respondendo a…" muda a altura depois;
-      // e um envio pode remontar a lista de novo quando o Instagram confirma (~0,5 s depois).
+      // Segura até a conversa ficar 1 s sem precisar de correção (no máximo 15 s). Em conversas longas,
+      // montar a lista nova trava a página por vários segundos; a barra "Respondendo a…" muda a altura
+      // depois; e um envio pode remontar a lista de novo quando o Instagram confirma (~0,5 s depois).
       const t0 = Date.now();
       let misses = 0;
       let seen = false;
       let stableSince = t0;
       let last = null; // última lista vista com a mensagem no lugar: {sc, viewTop, y}
+      let lastIter = t0;
       const running = () => {
         const now = Date.now();
-        if (now - t0 > 6000) return false;
+        if (now - t0 > 15000) return false;
         return seen ? now - stableSince < 1000 : now - t0 < 1500 || misses < 30;
       };
       while (running() && !userScrolled && app.jumpToken === token) {
@@ -1496,6 +1498,10 @@
           requestAnimationFrame(r);
           setTimeout(r, 50);
         });
+        // a página ficou parada um bom tempo (o Instagram montando a lista): isso não conta como estável
+        const nowT = Date.now();
+        if (nowT - lastIter > 400) stableSince = nowT;
+        lastIter = nowT;
         const sc = scroller();
         if (!sc) continue;
         if (last && sc !== last.sc && !(last.sc.isConnected && last.sc.clientHeight > 0)) {
@@ -1705,14 +1711,13 @@
     await showBusy('Enviando…', dmRect());
     let ok = false;
     try {
-      if (!(await clearComposer(box))) {
-        setStatus('Não foi possível preparar a resposta; nada foi enviado.', null, 5000);
-        return;
-      }
       document.getElementById('iba-replybar')?.remove(); // a barra nativa ocupa o lugar dela
-      const filled = await fillReply(r.target, text, () => anchor && holdThroughJump(anchor));
+      // o texto fica na caixa: o Instagram guarda o rascunho ao trocar pro modo resposta (não precisa
+      // apagar e redigitar, o que levava ~1 s e era o ponto que mais falhava com a página travada)
+      const filled = await fillReply(r.target, text, () => anchor && holdThroughJump(anchor), true);
       if (!filled) {
-        await restoreDraft(text);
+        const left = composerBox();
+        if (!left || !normText(left.innerText)) await restoreDraft(text);
         return;
       }
       if (anchor) holdThroughJump(anchor); // enviar (ou cancelar no ensaio) remonta a lista de novo
@@ -1726,9 +1731,14 @@
         const sentAt = Date.now();
         clickSend(composerBox());
         ok = true;
-        waitHandled({ id: r.target.id, mids: [r.target.id] }, 'reply', sentAt)
+        // (a página pode ficar travada vários segundos remontando a lista: espera mais que no envio comum)
+        const mids = (app.msgToItem.get(r.target.id) || { mids: [r.target.id] }).mids;
+        waitHandled({ id: r.target.id, mids }, 'reply', sentAt, 20000)
           .then((seen) => {
-            if (!seen) setStatus('Resposta enviada, mas ainda não apareceu na conversa. Confira.', null, 5000);
+            if (!seen) return setStatus('Resposta enviada, mas ainda não apareceu na conversa. Confira.', null, 5000);
+            // conta já: o item vira "tratado" (e feito, com a opção ligada) sem esperar o próximo ciclo
+            if (!app.loading) refreshFrom(readThread());
+            render(true);
           })
           .catch(() => {});
       }
@@ -2103,7 +2113,9 @@
   // Abre a resposta nativa na mensagem e escreve o texto (já em linhas, via lineText), conferindo
   // que a caixa ficou exatamente com ele. Devolve a caixa, ou false (nesse caso nada sobra: a caixa é
   // limpa e o modo resposta, cancelado). beforeClick roda logo antes do clique em Responder.
-  async function fillReply(item, text, beforeClick) {
+  // keepDraft: o texto já está na caixa (o rascunho do Instagram sobrevive à troca pro modo resposta),
+  // então não é apagado nem redigitado; só conferido. Se sumir, é digitado de novo.
+  async function fillReply(item, text, beforeClick, keepDraft) {
     const el = await ensureRendered(item);
     const btn = el && messageAction(el, SEL.replyBtn);
     if (!btn) {
@@ -2111,26 +2123,32 @@
       return false;
     }
     let box = composerBox();
-    if (box && normText(box.innerText)) {
+    const draft = box ? lineText(box.innerText) : '';
+    if (draft && !(keepDraft && draft === text)) {
       setStatus('A caixa de mensagem da DM já tem um rascunho. Envie ou apague antes.', null, 6000);
       return false;
     }
     if (beforeClick) beforeClick();
     btn.click();
-    await sleep(200);
+    // espera o modo resposta montar (em conversas longas a lista inteira é remontada: pode levar vários
+    // segundos) e a caixa nova aparecer; escrever antes disso cairia na caixa que o Instagram vai descartar
+    for (let i = 0; i < 100 && !(realOnes(SEL.cancelReply).length && composerBox()); i++) await sleep(50);
+    await sleep(50);
     box = composerBox();
     if (!box) {
       await cancelReplyMode();
       setStatus('Caixa de mensagem não encontrada.', null, 4000);
       return false;
     }
-    box.focus({ preventScroll: true });
-    // linha a linha; entre elas, uma quebra de linha (o mesmo que Shift+Enter no Instagram)
-    text.split('\n').forEach((line, i) => {
-      if (i > 0) box.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertLineBreak', bubbles: true, cancelable: true }));
-      document.execCommand('insertText', false, line);
-    });
-    await sleep(200);
+    if (!(keepDraft && lineText(box.innerText) === text)) {
+      box.focus({ preventScroll: true });
+      // linha a linha; entre elas, uma quebra de linha (o mesmo que Shift+Enter no Instagram)
+      text.split('\n').forEach((line, i) => {
+        if (i > 0) box.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertLineBreak', bubbles: true, cancelable: true }));
+        document.execCommand('insertText', false, line);
+      });
+      for (let i = 0; i < 8 && (!composerBox() || lineText(composerBox().innerText) !== text); i++) await sleep(50);
+    }
     box = composerBox();
     // trava de segurança: só envia se a caixa tiver exatamente o texto digitado (mesmas linhas)
     if (!box || lineText(box.innerText) !== text) {
@@ -2475,6 +2493,14 @@
   // "Print" da página feito com DOM: copia os elementos do body no estado atual (rolagens incluídas),
   // com os vídeos trocados pelo quadro atual. Fica idêntico à tela e cobre tudo enquanto o script age.
   const SNAP_SKIP = /^(SCRIPT|STYLE|LINK|NOSCRIPT|TEMPLATE|IFRAME|AUDIO|OBJECT|EMBED)$/;
+  // Contêiner das "linhas" da conversa (um filho por mensagem, centenas deles): é o que torna a cópia
+  // cara depois que o Instagram monta a lista inteira (dezenas de milhares de nós).
+  function rowsContainer() {
+    const sc = scroller();
+    const first = sc && visibleMessages(sc)[0];
+    for (let a = first; a && a !== document.body; a = a.parentElement) if (a.parentElement && a.parentElement.children.length > 40) return a.parentElement;
+    return null;
+  }
   function snapshotPage() {
     const ours = (el) => el.id === 'iba-root' || el.id === 'iba-busy' || el.id === 'iba-style' || el.id === 'iba-vctl';
     const pathOf = (el) => {
@@ -2482,19 +2508,49 @@
       for (let n = el; n && n !== document.body; n = n.parentElement) p.unshift(Array.prototype.indexOf.call(n.parentElement.children, n));
       return p;
     };
+    const rc = rowsContainer();
+    // linhas da conversa fora da tela viram caixas vazias com a mesma altura (a cópia só precisa
+    // mostrar o que está na tela; as alturas mantêm a posição de rolagem igual à original)
+    const vh = window.innerHeight;
+    const cloneLite = (el) => {
+      if (!rc || !el.contains(rc)) return el.cloneNode(true);
+      const c = el.cloneNode(false);
+      if (el === rc) {
+        for (const row of el.children) {
+          const r = row.getBoundingClientRect();
+          if (r.bottom > -vh && r.top < vh * 2) c.appendChild(row.cloneNode(true));
+          else {
+            const cs = getComputedStyle(row);
+            const ph = document.createElement('div');
+            ph.style.cssText = `height:${r.height}px;margin:${cs.marginTop} ${cs.marginRight} ${cs.marginBottom} ${cs.marginLeft};flex:none`;
+            c.appendChild(ph);
+          }
+        }
+      } else for (const ch of el.childNodes) c.appendChild(cloneLite(ch));
+      return c;
+    };
+    // quem rola (com a posição), ignorando o painel, o véu e o miolo da lista de mensagens
     const scrolled = [];
-    for (const el of document.body.querySelectorAll('*')) {
-      if ((el.scrollTop || el.scrollLeft) && !el.closest('#iba-root, #iba-busy')) scrolled.push({ path: pathOf(el), top: el.scrollTop, left: el.scrollLeft });
-    }
-    const videos = [...document.body.querySelectorAll('video')].filter((v) => !v.closest('#iba-root, #iba-busy'));
+    const scan = (el) => {
+      if (ours(el) || el === rc) return;
+      if (el.scrollTop || el.scrollLeft) scrolled.push({ path: pathOf(el), top: el.scrollTop, left: el.scrollLeft });
+      for (const ch of el.children) scan(ch);
+    };
+    for (const ch of document.body.children) scan(ch);
+    // os vídeos são marcados pra achar a cópia de cada um (parte deles não entra na cópia)
+    const videos = [...document.body.querySelectorAll('video')].filter((v) => !v.closest('#iba-root, #iba-busy') && !(rc && rc.contains(v) && v.getBoundingClientRect().bottom < -vh));
+    videos.forEach((v, i) => v.setAttribute('data-iba-vi', String(i)));
     const snap = h('div', { id: 'iba-snap', 'aria-hidden': 'true' });
     snap.inert = true;
     // placeholders mantêm os índices dos filhos, usados pra reaplicar as rolagens
-    for (const ch of document.body.children) snap.appendChild(ours(ch) || SNAP_SKIP.test(ch.tagName) ? document.createElement('i') : ch.cloneNode(true));
-    const copies = [...snap.querySelectorAll('video')];
+    for (const ch of document.body.children) snap.appendChild(ours(ch) || SNAP_SKIP.test(ch.tagName) ? document.createElement('i') : cloneLite(ch));
+    for (const v of videos) v.removeAttribute('data-iba-vi');
+    const copies = [];
+    for (const c of snap.querySelectorAll('video[data-iba-vi]')) copies[+c.getAttribute('data-iba-vi')] = c;
     videos.forEach((v, i) => {
       const copy = copies[i];
       if (!copy) return;
+      copy.removeAttribute('data-iba-vi');
       const f = isShown(v) && frozenFrame(v, false);
       if (f) {
         f.canvas.className = copy.className;
@@ -3664,7 +3720,7 @@
 .iba-rx-b:hover:not(:disabled){background:#38383b;transform:scale(1.12)}
 .iba-rx-b:disabled{opacity:.4;cursor:default}
 .iba-rx-b.on{background:#0c3657;box-shadow:inset 0 0 0 2px #0095f6}
-.iba-reply{width:100%;resize:none;overflow-y:auto;line-height:1.35;min-height:34px;max-height:132px;user-select:text}
+.iba-reply{field-sizing:content;width:100%;resize:none;overflow-y:auto;line-height:1.35;min-height:34px;max-height:132px;user-select:text}
 .iba-seg{display:flex;background:#2a2a2d;border-radius:9px;padding:3px;gap:3px;margin-bottom:8px}
 .iba-seg-b{flex:1;background:none;border:0;color:#a8a8a8;border-radius:7px;padding:5px 6px;font-size:12px;font-weight:600;cursor:pointer}
 .iba-seg-b:hover{color:#fff}
@@ -4553,17 +4609,35 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
       value: app.viewerDraft || '',
       disabled: busy || !it,
     });
+    // devolve true se a altura da caixa mudou
+    let lastH = 0;
+    // com field-sizing (Chrome 123+) a própria caixa cresce sozinha, sem o vai-e-volta de medir a altura
+    // por script (cada medida força o layout da página inteira, que com a conversa toda montada é lento)
+    const nativeGrow = !!(window.CSS && CSS.supports && CSS.supports('field-sizing', 'content'));
+    if (nativeGrow && window.ResizeObserver) new ResizeObserver(() => input.isConnected && fitToViewport()).observe(input);
     const grow = () => {
+      if (nativeGrow) return false;
       input.style.height = 'auto';
-      input.style.height = Math.min(input.scrollHeight + 2, 132) + 'px';
+      const hgt = Math.min(input.scrollHeight + 2, 132);
+      input.style.height = hgt + 'px';
+      const changed = hgt !== lastH;
+      lastH = hgt;
+      return changed;
     };
+    let hasText = !!normText(input.value);
     input.addEventListener('input', () => {
       app.viewerDraft = input.value;
-      grow();
-      // com texto escrito, o "Feito ▶" vira "Enviar + Feito ▶" (envia a resposta antes de avançar)
-      const b = body.querySelector('.iba-done-next');
-      if (b) setDoneNextLabel(b, !!normText(input.value));
-      fitToViewport();
+      // o resto só é refeito quando algo muda (altura da caixa, ou o texto passa a existir/sumir):
+      // refazer o encaixe do painel a cada tecla força um recálculo de layout da página inteira
+      const resized = grow();
+      const nowText = !!normText(input.value);
+      if (nowText !== hasText) {
+        hasText = nowText;
+        // com texto escrito, o "Feito ▶" vira "Enviar + Feito ▶" (envia a resposta antes de avançar)
+        const b = body.querySelector('.iba-done-next');
+        if (b) setDoneNextLabel(b, nowText);
+      }
+      if (resized) fitToViewport();
     });
     setTimeout(grow, 0);
     input.addEventListener('keydown', async (e) => {
@@ -4675,12 +4749,15 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
   }
   function renderNow(soft) {
     const root = ensureRoot();
+    // (a assinatura percorre a fila toda: calculada uma vez só por redesenho)
+    let sig = null;
     if (soft) {
       // o ciclo periódico só redesenha o painel principal, e só se algo visível mudou
       if (app.view !== 'main' || !app.st) return;
-      if (signature() === app.lastSig) return;
+      sig = signature();
+      if (sig === app.lastSig) return;
     }
-    app.lastSig = app.view === 'main' && app.st ? signature() : '';
+    app.lastSig = app.view === 'main' && app.st ? sig || signature() : '';
 
     // preserva o foco da caixa de resposta do visualizador entre redesenhos
     const replyFocused = app.viewerInput && document.activeElement === app.viewerInput;
