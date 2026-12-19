@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram DM Backlog Assistant
 // @namespace    ig-backlog-assistant
-// @version      2.4.1
+// @version      2.4.2
 // @description  Fila dos compartilhamentos recebidos numa DM, do mais antigo pro mais novo, com pulo instantâneo, destaque, progresso salvo e resposta rápida pelo visualizador. Só age no Instagram quando você aciona um botão ou atalho do painel.
 // @homepageURL  https://github.com/calmoon/instagram-backlog-assistant
 // @supportURL   https://github.com/calmoon/instagram-backlog-assistant/issues
@@ -2449,10 +2449,41 @@
     s = Math.max(0, Math.floor(s || 0));
     return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
   };
+  // Área de um elemento que aparece de fato: recortada pela janela e por cada ancestral (até stop) que
+  // esconde o que transborda. Num carrossel, os slides vizinhos ficam fora da "janela" do carrossel.
+  function shownRect(el, stop) {
+    let r = el.getBoundingClientRect();
+    let l = Math.max(r.left, 0);
+    let t = Math.max(r.top, 0);
+    let rt = Math.min(r.right, window.innerWidth);
+    let b = Math.min(r.bottom, window.innerHeight);
+    for (let a = el.parentElement; a && a !== stop && rt > l && b > t; a = a.parentElement) {
+      const cs = getComputedStyle(a);
+      if (cs.overflowX === 'visible' && cs.overflowY === 'visible') continue;
+      r = a.getBoundingClientRect();
+      l = Math.max(l, r.left);
+      t = Math.max(t, r.top);
+      rt = Math.min(rt, r.right);
+      b = Math.min(b, r.bottom);
+    }
+    return rt > l && b > t ? { width: rt - l, height: b - t } : { width: 0, height: 0 };
+  }
+  const shownArea = (el, stop) => {
+    const s = shownRect(el, stop);
+    return s.width * s.height;
+  };
+  // O vídeo que está na tela no visualizador: a mídia com mais área visível (num carrossel, a maior
+  // mídia pode ser um slide vizinho, fora de vista, ou uma foto).
   function viewerVideo() {
     const d = viewerDialog();
-    const m = d && largestMedia(d);
-    return m && m.tagName === 'VIDEO' && isShown(m) && isFinite(m.duration) && m.duration > 0 ? m : null;
+    if (!d) return null;
+    let best = null;
+    let area = 0;
+    for (const m of d.querySelectorAll('video, img')) {
+      const a = isShown(m) ? shownArea(m, d) : 0;
+      if (a > area) (area = a), (best = m);
+    }
+    return best && best.tagName === 'VIDEO' && area > 20000 && isFinite(best.duration) && best.duration > 0 ? best : null;
   }
   // Celular: o reel abre num player de tela cheia por cima da conversa, sem modal nem mudança de URL.
   // Deslizando, ele segue com reels sugeridos pelo Instagram; o vídeo "atual" é o que ocupa a tela.
@@ -2559,8 +2590,11 @@
     vctl.fill.style.width = `${f * 100}%`;
     vctl.knob.style.left = `${f * 100}%`;
     const sec = Math.floor(v.currentTime);
-    if (force || sec !== vctl.lastSec) {
+    // outro vídeo (próximo slide do carrossel…) também começa em 0:00: redesenha a duração dele
+    if (force || sec !== vctl.lastSec || v !== vctl.paintedFor || v.duration !== vctl.paintedDur) {
       vctl.lastSec = sec;
+      vctl.paintedFor = v;
+      vctl.paintedDur = v.duration;
       vctl.time.textContent = `${fmtClock(v.currentTime)} / ${fmtClock(v.duration)}`;
       for (const b of vctl.menu.children) b.classList.toggle('on', +b.dataset.rate === wantedRate());
     }
@@ -2570,10 +2604,25 @@
   function videoFrame() {
     if (!vctl) return;
     vctl.raf = requestAnimationFrame(videoFrame);
-    // no feed de reels do celular o vídeo atual muda ao deslizar; no visualizador, só quando ele troca
+    // no feed de reels do celular o vídeo atual muda ao deslizar; no visualizador, quando ele troca ou
+    // quando o carrossel passa pra outro slide (conferido a cada ~10 quadros)
     let v = vctl.video;
-    if (!app.viewerActive || !v || !v.isConnected) v = vctl.video = currentVideo();
+    vctl.frames = (vctl.frames || 0) + 1;
+    if (!app.viewerActive || !v || !v.isConnected || vctl.moving || vctl.frames % 10 === 0) v = vctl.video = currentVideo();
     if (!v) return removeVideoControls();
+    // carrossel passando de slide: o vídeo desliza de lado. Os controles somem enquanto ele se mexe
+    // (ou está mais da metade fora do quadro), em vez de "voar" junto, e voltam quando o slide assenta.
+    if (app.viewerActive) {
+      const d = viewerDialog();
+      const vr = v.getBoundingClientRect();
+      // (vídeo que acabou de virar o atual conta como em movimento até a posição dele se repetir)
+      const slid = vctl.lastVideo !== v || vctl.lastLeft == null || Math.abs(vr.left - vctl.lastLeft) > 0.5;
+      vctl.lastLeft = vr.left;
+      vctl.lastVideo = v;
+      vctl.moving = !!(slid || (d && vr.width && shownRect(v, d).width < vr.width * 0.5));
+      vctl.el.style.visibility = vctl.moving ? 'hidden' : '';
+      if (vctl.moving) return;
+    }
     if (Math.abs(v.playbackRate - wantedRate()) > 0.01) v.playbackRate = wantedRate();
     const r = v.getBoundingClientRect();
     const st = vctl.el.style;
@@ -5264,42 +5313,72 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     else app.viewerPendingUntil = 0;
     fastTicks();
   }
+  // O Instagram fecha o post/reel aberto com history.back(). Se o fechamento for acionado duas vezes
+  // antes de o modal sumir (comum em conversas longas, onde ele demora a desmontar), o segundo "voltar"
+  // tira da conversa e cai na página anterior (caixa de entrada, outra conversa…). Três proteções:
+  // barra o "voltar" repetido, barra o "voltar" logo depois de fechar o visualizador e, se mesmo assim a
+  // página sair da conversa nesse instante (por outro caminho), avança de volta na hora.
+  let leftViewerAt = 0; // quando a URL saiu de um post/reel e voltou pra conversa da fila
+  let backPendingAt = 0; // um "voltar" pedido e ainda não concluído (o popstate dele não chegou)
+  let lastPath = location.pathname;
+  const threadPathOf = () => (app.pathId ? `/direct/t/${app.pathId}` : null);
+  function notePath() {
+    const p = location.pathname;
+    const t = threadPathOf();
+    if (t && SEL.viewerPath.test(lastPath) && p.startsWith(t)) leftViewerAt = Date.now();
+    lastPath = p;
+  }
+  const blockBack = () => {
+    const t = threadPathOf();
+    if (!t) return false;
+    // dois cliques em "fechar" seguidos pedem dois "voltar" antes de o primeiro mudar a URL
+    if (SEL.viewerPath.test(location.pathname) && Date.now() - backPendingAt < 1500) return true;
+    // já de volta na conversa: o modal ainda na tela, ou acabou de fechar
+    return location.pathname.startsWith(t) && (!!viewerDialog() || Date.now() - leftViewerAt < 4000);
+  };
   for (const method of ['pushState', 'replaceState']) {
     const original = history[method];
     history[method] = function (...args) {
       const result = original.apply(this, args);
+      notePath();
       setTimeout(onUrlChange, 0);
       return result;
     };
   }
-  window.addEventListener('popstate', () => setTimeout(onUrlChange, 0));
-
-  // O Instagram fecha o post/reel aberto com history.back(). Se o fechamento for acionado duas vezes
-  // antes de o modal sumir (comum em conversas longas, onde ele demora a desmontar), o segundo "voltar"
-  // tira da conversa e cai na página anterior (ex.: outra conversa). Barra esse segundo "voltar":
-  // já de volta na conversa da fila, com o modal ainda na tela ou logo depois de fechá-lo.
-  let leftViewerAt = 0;
-  let backPendingAt = 0; // um "voltar" pedido e ainda não concluído (o popstate dele não chegou)
-  let lastPath = location.pathname;
-  window.addEventListener('popstate', () => {
-    backPendingAt = 0;
-    if (SEL.viewerPath.test(lastPath) && !SEL.viewerPath.test(location.pathname)) leftViewerAt = Date.now();
-    lastPath = location.pathname;
-  });
   {
     const originalBack = history.back;
     history.back = function (...args) {
-      const onThread = !!(app.pathId && location.pathname.startsWith(`/direct/t/${app.pathId}`));
-      // dois cliques em "fechar" seguidos pedem dois "voltar" antes de o primeiro mudar a URL
-      const repeated = !!(app.pathId && SEL.viewerPath.test(location.pathname) && Date.now() - backPendingAt < 1500);
-      if (repeated || (onThread && (viewerDialog() || Date.now() - leftViewerAt < 4000))) {
-        log('"Voltar" repetido ao fechar o visualizador ignorado (sairia da conversa)');
+      if (blockBack()) {
+        log('"Voltar" repetido ao fechar o visualizador ignorado (sairia da conversa)', new Error().stack);
         return undefined;
       }
       backPendingAt = Date.now();
       return originalBack.apply(this, args);
     };
+    const originalGo = history.go;
+    history.go = function (delta, ...rest) {
+      if (delta < 0 && blockBack()) {
+        log('"Voltar" (go) repetido ao fechar o visualizador ignorado', new Error().stack);
+        return undefined;
+      }
+      if (delta < 0) backPendingAt = Date.now();
+      return originalGo.call(this, delta, ...rest);
+    };
   }
+  window.addEventListener('popstate', () => {
+    backPendingAt = 0;
+    const from = lastPath;
+    const t = threadPathOf();
+    notePath();
+    // rede de segurança: saiu da conversa da fila logo depois de fechar um post, sem ser pra outro post
+    if (t && from.startsWith(t) && !location.pathname.startsWith(t) && !SEL.viewerPath.test(location.pathname) && Date.now() - leftViewerAt < 4000) {
+      log('Saída da conversa logo depois de fechar o visualizador; voltando pra ela');
+      leftViewerAt = 0;
+      history.forward();
+      return;
+    }
+    setTimeout(onUrlChange, 0);
+  });
 
   setInterval(tick, CONFIG.TICK_MS);
   tick();
