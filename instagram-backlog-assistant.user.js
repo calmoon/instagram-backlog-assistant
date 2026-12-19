@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram DM Backlog Assistant
 // @namespace    ig-backlog-assistant
-// @version      2.4.2
+// @version      2.4.3
 // @description  Fila dos compartilhamentos recebidos numa DM, do mais antigo pro mais novo, com pulo instantâneo, destaque, progresso salvo e resposta rápida pelo visualizador. Só age no Instagram quando você aciona um botão ou atalho do painel.
 // @homepageURL  https://github.com/calmoon/instagram-backlog-assistant
 // @supportURL   https://github.com/calmoon/instagram-backlog-assistant/issues
@@ -2599,6 +2599,88 @@
       for (const b of vctl.menu.children) b.classList.toggle('on', +b.dataset.rate === wantedRate());
     }
   }
+  /* ---------- post remontado pelo Instagram depois de um clique ----------
+   * No Firefox, o primeiro clique dentro do post aberto faz o Instagram jogar o post inteiro fora e montar
+   * de novo (~0,1 s depois): o vídeo novo nasce do começo e os comentários voltam pro topo. Aqui o script
+   * guarda o ponto e o estado do vídeo a cada quadro e a rolagem dos comentários no clique; se um vídeo
+   * novo aparecer no mesmo lugar logo depois de um clique, devolve o ponto, a pausa e a rolagem. */
+  let lastVid = null; // {v, t, paused, left, width, path, at}
+  let viewerClick = null; // {at, scroll}: último clique dentro do post aberto
+  app.debugRemount = () => ({ lastVid, viewerClick }); // depuração (inspecionar no console)
+  // A lista de comentários (o que rola dentro do post).
+  function commentsScroller(d) {
+    let best = null;
+    for (const el of d.querySelectorAll('ul, div')) {
+      if (el.scrollHeight <= el.clientHeight + 20 || el.clientHeight < 150) continue;
+      const oy = getComputedStyle(el).overflowY;
+      if ((oy === 'auto' || oy === 'scroll') && (!best || el.clientHeight > best.clientHeight)) best = el;
+    }
+    return best;
+  }
+  document.addEventListener(
+    'pointerdown',
+    (e) => {
+      if (!app.viewerActive || app.viewerBusy) return;
+      const d = viewerDialog();
+      if (!d || !(d.contains(e.target) || (e.target.closest && e.target.closest('#iba-vctl')))) return;
+      const sc = commentsScroller(d);
+      viewerClick = { at: Date.now(), scroll: sc ? sc.scrollTop : 0 };
+    },
+    true
+  );
+  // pausa, avanço e salto do vídeo atual: anotados na hora (os quadros de animação podem atrasar)
+  for (const ev of ['pause', 'play', 'timeupdate', 'seeked']) {
+    document.addEventListener(
+      ev,
+      (e) => {
+        const s = lastVid;
+        if (!s || e.target !== s.v || !s.v.isConnected) return;
+        s.t = s.v.currentTime;
+        s.paused = s.v.paused;
+        s.at = Date.now();
+      },
+      true
+    );
+  }
+  function trackViewerVideo(v) {
+    const prev = lastVid;
+    const r = v.getBoundingClientRect();
+    if (prev && prev.v !== v && !prev.v.isConnected && !app.viewerBusy) {
+      const now = Date.now();
+      const sameSpot = Math.abs(r.left - prev.left) < 3 && Math.abs(r.width - prev.width) < 3;
+      // (os controles podem sumir por um instante na troca e só voltar no ciclo seguinte: até 2,5 s)
+      if (viewerClick && now - viewerClick.at < 3000 && now - prev.at < 2500 && prev.path === location.pathname && sameSpot && prev.t > 0.3) {
+        restoreAfterRemount(v, prev, viewerClick.scroll);
+      }
+    }
+    lastVid = { v, t: v.currentTime, paused: v.paused, left: r.left, width: r.width, path: location.pathname, at: Date.now() };
+  }
+  function restoreAfterRemount(v, s, scroll) {
+    log('Post remontado pelo Instagram depois do clique; devolvendo o vídeo pra', s.t.toFixed(1), 's', s.paused ? '(pausado)' : '');
+    // o Instagram zera o tempo ao montar e dá play logo depois: corrige a cada um desses passos por 2 s
+    const apply = () => {
+      if (!v.isConnected) return;
+      if (v.readyState >= 1 && Math.abs(v.currentTime - s.t) > 0.5) v.currentTime = s.t;
+      if (s.paused && !v.paused) v.pause();
+    };
+    const events = ['loadedmetadata', 'canplay', 'play', 'playing'];
+    for (const ev of events) v.addEventListener(ev, apply);
+    apply();
+    setTimeout(() => {
+      for (const ev of events) v.removeEventListener(ev, apply);
+    }, 2000);
+    // comentários: a lista nova chega vazia e vai crescendo; volta pra mesma altura assim que der
+    if (scroll > 0) {
+      const t0 = Date.now();
+      const fix = () => {
+        const d = viewerDialog();
+        const sc = d && commentsScroller(d);
+        if (sc && Math.abs(sc.scrollTop - scroll) > 2) sc.scrollTop = scroll;
+        if ((!sc || Math.abs(sc.scrollTop - scroll) > 2) && Date.now() - t0 < 2000) setTimeout(fix, 100);
+      };
+      setTimeout(fix, 50);
+    }
+  }
   // A cada quadro: acompanha o vídeo (posição na tela, progresso) e mantém a velocidade escolhida
   // (o Instagram volta pra 1× quando troca de vídeo).
   function videoFrame() {
@@ -2610,6 +2692,7 @@
     vctl.frames = (vctl.frames || 0) + 1;
     if (!app.viewerActive || !v || !v.isConnected || vctl.moving || vctl.frames % 10 === 0) v = vctl.video = currentVideo();
     if (!v) return removeVideoControls();
+    if (app.viewerActive) trackViewerVideo(v);
     // carrossel passando de slide: o vídeo desliza de lado. Os controles somem enquanto ele se mexe
     // (ou está mais da metade fora do quadro), em vez de "voar" junto, e voltam quando o slide assenta.
     if (app.viewerActive) {
