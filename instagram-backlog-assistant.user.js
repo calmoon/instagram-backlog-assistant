@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram DM Backlog Assistant
 // @namespace    ig-backlog-assistant
-// @version      2.4.3
+// @version      2.4.4
 // @description  Fila dos compartilhamentos recebidos numa DM, do mais antigo pro mais novo, com pulo instantâneo, destaque, progresso salvo e resposta rápida pelo visualizador. Só age no Instagram quando você aciona um botão ou atalho do painel.
 // @homepageURL  https://github.com/calmoon/instagram-backlog-assistant
 // @supportURL   https://github.com/calmoon/instagram-backlog-assistant/issues
@@ -2624,10 +2624,24 @@
       const d = viewerDialog();
       if (!d || !(d.contains(e.target) || (e.target.closest && e.target.closest('#iba-vctl')))) return;
       const sc = commentsScroller(d);
-      viewerClick = { at: Date.now(), scroll: sc ? sc.scrollTop : 0 };
+      viewerClick = { at: Date.now(), scroll: sc ? sc.scrollTop : 0, paused: false };
     },
     true
   );
+  // Clique pra pausar: no Firefox o Instagram pausa o vídeo e o troca antes de o evento "pause" chegar.
+  // Por isso a pausa é anotada no momento em que é pedida ao vídeo atual, logo depois do clique.
+  {
+    const originalPause = HTMLMediaElement.prototype.pause;
+    HTMLMediaElement.prototype.pause = function (...args) {
+      if (viewerClick && lastVid && this === lastVid.v && Date.now() - viewerClick.at < 800) {
+        viewerClick.paused = true;
+        lastVid.t = this.currentTime;
+        lastVid.paused = true;
+        lastVid.at = Date.now();
+      }
+      return originalPause.apply(this, args);
+    };
+  }
   // pausa, avanço e salto do vídeo atual: anotados na hora (os quadros de animação podem atrasar)
   for (const ev of ['pause', 'play', 'timeupdate', 'seeked']) {
     document.addEventListener(
@@ -2650,25 +2664,28 @@
       const sameSpot = Math.abs(r.left - prev.left) < 3 && Math.abs(r.width - prev.width) < 3;
       // (os controles podem sumir por um instante na troca e só voltar no ciclo seguinte: até 2,5 s)
       if (viewerClick && now - viewerClick.at < 3000 && now - prev.at < 2500 && prev.path === location.pathname && sameSpot && prev.t > 0.3) {
-        restoreAfterRemount(v, prev, viewerClick.scroll);
+        restoreAfterRemount(v, { ...prev, paused: prev.paused || viewerClick.paused }, viewerClick.scroll);
       }
     }
     lastVid = { v, t: v.currentTime, paused: v.paused, left: r.left, width: r.width, path: location.pathname, at: Date.now() };
   }
   function restoreAfterRemount(v, s, scroll) {
     log('Post remontado pelo Instagram depois do clique; devolvendo o vídeo pra', s.t.toFixed(1), 's', s.paused ? '(pausado)' : '');
-    // o Instagram zera o tempo ao montar e dá play logo depois: corrige a cada um desses passos por 2 s
+    // o Instagram zera o tempo ao montar e dá play logo depois: corrige a cada um desses passos. O ponto,
+    // por 2 s; a pausa (se o clique foi pra pausar), por até 6 s ou até o próximo clique no post
+    const restoredAt = Date.now();
+    const holdPause = () => s.paused && Date.now() - restoredAt < 6000 && !(viewerClick && viewerClick.at > restoredAt);
     const apply = () => {
       if (!v.isConnected) return;
-      if (v.readyState >= 1 && Math.abs(v.currentTime - s.t) > 0.5) v.currentTime = s.t;
-      if (s.paused && !v.paused) v.pause();
+      if (Date.now() - restoredAt < 2000 && v.readyState >= 1 && Math.abs(v.currentTime - s.t) > 0.5) v.currentTime = s.t;
+      if (holdPause() && !v.paused) v.pause();
     };
-    const events = ['loadedmetadata', 'canplay', 'play', 'playing'];
+    const events = ['loadedmetadata', 'canplay', 'play', 'playing', 'timeupdate'];
     for (const ev of events) v.addEventListener(ev, apply);
     apply();
     setTimeout(() => {
       for (const ev of events) v.removeEventListener(ev, apply);
-    }, 2000);
+    }, 6000);
     // comentários: a lista nova chega vazia e vai crescendo; volta pra mesma altura assim que der
     if (scroll > 0) {
       const t0 = Date.now();
