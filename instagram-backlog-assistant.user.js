@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram DM Backlog Assistant
 // @namespace    ig-backlog-assistant
-// @version      2.3.1
+// @version      2.4.0
 // @description  Fila dos compartilhamentos recebidos numa DM, do mais antigo pro mais novo, com pulo instantâneo, destaque, progresso salvo e resposta rápida pelo visualizador. Só age no Instagram quando você aciona um botão ou atalho do painel.
 // @homepageURL  https://github.com/calmoon/instagram-backlog-assistant
 // @supportURL   https://github.com/calmoon/instagram-backlog-assistant/issues
@@ -219,7 +219,8 @@
         autoDone: true,
         hideExpired: true,
         holdOnSend: true, // depois de enviar mensagem com o item na tela, volta pro item
-        autoAdvance: false, // no visualizador: depois de reagir/responder, marca feito e vai pro próximo
+        autoAdvance: false, // no visualizador (e no player do celular): depois de reagir/responder, marca feito e vai pro próximo
+        autoAdvanceDm: true, // na conversa: depois de reagir/responder ao item atual, marca feito e vai pro próximo
       },
     };
   }
@@ -1695,16 +1696,135 @@
     return svg;
   }
 
-  // Envio com a nossa barra aberta: guarda o texto, ativa a resposta nativa na mensagem, reescreve o
-  // texto, confere e envia. Tudo por baixo de um véu (cópia estática da tela + indicador), porque a
-  // resposta nativa remonta a lista duas vezes (ao abrir e ao enviar) e trava a página em conversas
-  // longas. A conversa volta exatamente pra onde estava.
+  /* ---------- envio direto (as mesmas chamadas internas que o Instagram faz ao enviar) ----------
+   * Responder ou reagir pela interface liga o "modo resposta", e o Instagram remonta a conversa inteira:
+   * em conversas longas, vários segundos de página travada a cada vez. Aqui vão as mesmas chamadas que
+   * o Instagram faz ao enviar (IGDirectTextSendMutation / IGDirectReactionSendMutation), pelo ambiente
+   * Relay da própria página: nada é remontado e a confirmação volta em ~0,5 s. Se o Instagram mudar e
+   * elas não existirem mais, as funções devolvem null e o caminho antigo, pela interface, é usado. */
+  function igRequire(name) {
+    try {
+      const req = pageWindow.require;
+      return typeof req === 'function' ? req(name) : null;
+    } catch (e) {
+      return null;
+    }
+  }
+  // id de envio no formato do Instagram (momento do envio + aleatório)
+  const offlineId = () => ((BigInt(Date.now()) << 22n) | BigInt(Math.floor(Math.random() * 4194304))).toString();
+  // resolve com a resposta do servidor, false se falhou, null se o envio direto não está disponível
+  function commitIG(requestName, variables) {
+    const R = igRequire('relay-runtime');
+    const request = igRequire(requestName);
+    const env = relayEnv();
+    if (!R || typeof R.commitMutation !== 'function' || !request || !env || !app.threadFbid) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(false), 15000);
+      try {
+        R.commitMutation(env, {
+          mutation: request,
+          variables,
+          onCompleted: (resp, errors) => {
+            clearTimeout(timer);
+            resolve(errors && errors.length ? false : resp || true);
+          },
+          onError: (e) => {
+            clearTimeout(timer);
+            log('Envio direto falhou', e);
+            resolve(false);
+          },
+        });
+      } catch (e) {
+        clearTimeout(timer);
+        log('Envio direto indisponível', e);
+        resolve(null);
+      }
+    });
+  }
+  const canDirect = (kind) => !!(app.threadFbid && igRequire('relay-runtime') && igRequire(kind === 'react' ? 'IGDirectReactionSendMutation.graphql' : 'IGDirectTextSendMutation.graphql'));
+  // Responde (citando) uma mensagem da conversa. true = enviada, false = falhou, null = indisponível.
+  async function directReply(messageId, text) {
+    const r = await commitIG('IGDirectTextSendMutation.graphql', {
+      ig_thread_igid: app.threadFbid,
+      offline_threading_id: offlineId(),
+      recipient_igids: null,
+      replied_to_client_context: null,
+      replied_to_item_id: null,
+      reply_to_message_id: messageId,
+      sampled: null,
+      text: { sensitive_string_value: text },
+      mentions: [],
+      mentioned_user_ids: [],
+      commands: null,
+      forwarded_from_thread_id: null,
+      is_forwarded_from_own_message: null,
+      send_attribution: 'igd_web_chat_tab:in_thread',
+    });
+    return r === null ? null : !!r;
+  }
+  // Reage a uma mensagem (ou remove a minha reação). Mesmo retorno de directReply.
+  async function directReact(messageId, emoji, remove) {
+    const r = await commitIG('IGDirectReactionSendMutation.graphql', {
+      input: { emoji: emojiKey(emoji), item_id: '', message_id: messageId, reaction_status: remove ? 'deleted' : 'created', thread_id: app.threadFbid },
+    });
+    return r === null ? null : !!r;
+  }
+  // A mensagem enviada entra no fim da conversa e empurra o resto pra cima: segura o que está na tela.
+  function holdForNewMessage() {
+    const sc = scroller();
+    const anchor = sc && scrollAnchor(sc);
+    if (anchor) keepAnchor(anchor);
+  }
+
+  // Envio com a nossa barra aberta. Normalmente pelo envio direto (sem modo resposta: nada remonta e a
+  // conversa fica onde está). Sem ele, o caminho antigo: ativa a resposta nativa na mensagem, confere o
+  // texto e envia, por baixo de um véu (a resposta nativa remonta a lista duas vezes).
   async function sendOwnReply() {
     const r = app.ownReply;
     let box = composerBox();
     if (!r || app.ownSending || !box) return;
     const text = lineText(box.innerText);
     if (!text) return;
+    if (dryRun() || canDirect('reply')) {
+      app.ownSending = true;
+      let res;
+      const sentAt = Date.now();
+      try {
+        if (dryRun()) res = 'dry';
+        else {
+          holdForNewMessage();
+          res = await directReply(r.target.id, text);
+        }
+      } finally {
+        app.ownSending = false;
+      }
+      if (res !== null) {
+        if (!res) {
+          setStatus('A resposta não foi enviada; o texto continua na caixa.', null, 5000);
+          return;
+        }
+        await clearComposer(composerBox());
+        app.ownReply = null;
+        hideReplyBar();
+        const b = composerBox();
+        if (b && document.activeElement === b) b.blur(); // libera os atalhos (F etc.)
+        if (res === 'dry') {
+          setStatus(`🧪 Teste: resposta "${trunc(text.replace(/\n/g, ' ⏎ '), 40)}" conferida, mas não enviada.`, null, 5000);
+          return;
+        }
+        // conta já: o item vira "respondido" (e feito, com a opção ligada) assim que a resposta chega
+        const mids = (app.msgToItem.get(r.target.id) || { mids: [r.target.id] }).mids;
+        waitHandled({ id: r.target.id, mids }, 'reply', sentAt, 20000)
+          .then((seen) => {
+            if (!seen) return setStatus('Resposta enviada, mas ainda não apareceu na conversa. Confira.', null, 5000);
+            if (!app.loading) refreshFrom(readThread());
+            render(true);
+          })
+          .catch(() => {});
+        return;
+      }
+      // (envio direto indisponível: segue pelo caminho antigo)
+    }
     app.ownSending = true;
     const sc = scroller();
     const anchor = sc && scrollAnchor(sc);
@@ -2162,6 +2282,20 @@
   async function sendReply(item, text) {
     text = lineText(text);
     if (!text) return false;
+    if (!dryRun() && canDirect('reply')) {
+      holdForNewMessage();
+      const sentAt = Date.now();
+      const sent = await directReply(item.id, text);
+      if (sent !== null) {
+        if (!sent) {
+          setStatus('A resposta não foi enviada.', null, 5000);
+          return false;
+        }
+        const ok = await waitHandled(item, 'reply', sentAt, 10000);
+        setStatus(ok ? '✓ Resposta enviada.' : 'Resposta enviada, mas ainda não apareceu na conversa. Confira.', null, 4000);
+        return ok || true;
+      }
+    }
     const box = await fillReply(item, text);
     if (!box) return false;
     if (dryRun()) {
@@ -2208,6 +2342,19 @@
     return false;
   }
   async function sendReaction(item, emoji, mode = reactionMode(item, emoji)) {
+    if (!dryRun() && canDirect('react')) {
+      const sent = await directReact(item.id, emoji, mode === 'remove');
+      if (sent !== null) {
+        if (!sent) {
+          setStatus('A reação não foi enviada.', null, 4000);
+          return false;
+        }
+        const ok = await waitReaction(item, mode === 'remove' ? '' : emoji);
+        const done = mode === 'remove' ? 'Reação removida' : mode === 'swap' ? `Reação trocada pra ${emoji}` : `Reação ${emoji} enviada`;
+        setStatus(ok ? `✓ ${done}` : 'A reação foi enviada, mas ainda não apareceu na conversa. Confira.', null, 3500);
+        return ok || true;
+      }
+    }
     const el = await ensureRendered(item);
     const btn = el && messageAction(el, SEL.reactBtn);
     if (!btn) {
@@ -2751,6 +2898,11 @@
     const it = viewerItem();
     if (!it) return false;
     const mode = kind === 'react' ? reactionMode(it, payload) : 'reply';
+    // envio direto: o visualizador fica aberto (nada de fechar, mexer na conversa e reabrir)
+    if (dryRun() || canDirect(kind)) {
+      const fast = await viewerActDirect(it, kind, payload, mode, opts);
+      if (fast !== null) return fast;
+    }
     const label = mode === 'reply' ? 'Enviando resposta…' : mode === 'remove' ? 'Removendo a reação…' : mode === 'swap' ? `Trocando pra ${payload}…` : `Reagindo ${payload}…`;
     const r = await viewerTask(label, async () => {
       const res = kind === 'react' ? await sendReaction(it, payload, mode) : await sendReply(it, payload);
@@ -2772,6 +2924,60 @@
       return res;
     });
     return r || false;
+  }
+  // viewerAct pelo envio direto. Devolve null se o envio direto não está disponível (usa o caminho antigo).
+  async function viewerActDirect(it, kind, payload, mode, opts) {
+    if (app.viewerBusy) return false;
+    app.viewerBusy = true;
+    render();
+    let res;
+    try {
+      if (dryRun()) res = 'dry';
+      else {
+        holdForNewMessage();
+        const sentAt = Date.now();
+        res = kind === 'react' ? await directReact(it.id, payload, mode === 'remove') : await directReply(it.id, lineText(payload));
+        if (res) {
+          // espera o store confirmar (o item vira "respondido/reagido")
+          if (kind === 'react') await waitReaction(it, mode === 'remove' ? '' : payload, 8000);
+          else await waitHandled(it, 'reply', sentAt, 8000);
+          if (!app.loading) refreshFrom(readThread());
+        }
+      }
+    } finally {
+      app.viewerBusy = false;
+    }
+    if (res === null) return null;
+    if (!res) {
+      setStatus(kind === 'react' ? 'A reação não foi enviada.' : 'A resposta não foi enviada; o texto continua na caixa.', null, 5000);
+      render();
+      return false;
+    }
+    const dry = res === 'dry' ? '🧪 Ensaio: ' : '✓ ';
+    const what = mode === 'reply' ? 'Resposta enviada' : mode === 'remove' ? 'Reação removida' : mode === 'swap' ? `Reação trocada pra ${payload}` : `Reação ${payload} enviada`;
+    // remover uma reação não conta como "tratar" o item: não avança
+    const advance = (opts.forceAdvance || app.st.settings.autoAdvance) && mode !== 'remove';
+    if (advance) {
+      if (res !== 'dry' && !isDone(it)) {
+        pushUndo(it.id);
+        app.st.manual[it.id] = 'd';
+      }
+      const q = queue();
+      const target = nextPendingAfter(q, q.indexOf(it));
+      if (target) {
+        setStatus(`${dry}${what} · abrindo o próximo…`, null, 3000);
+        await viewerGo(target);
+      } else {
+        saveState();
+        render();
+        setStatus('🎉 Não há mais pendentes depois deste.', null, 5000);
+      }
+    } else {
+      saveState();
+      render();
+      setStatus(`${dry}${what}.`, null, 3500);
+    }
+    return res;
   }
   app.debugBusy = { show: showBusy, hide: hideBusy }; // depuração (inspecionar o véu no console)
   const viewerReact = (emoji) => viewerAct('react', emoji);
@@ -3010,7 +3216,8 @@
         { class: 'iba-pbar-row' },
         h('button', { class: 'iba-btn', title: 'Item anterior', onclick: actPrev, disabled: busy || i <= 0 }, '◀'),
         mid,
-        h('button', { class: 'iba-btn', title: 'Pula pro próximo pendente', onclick: actNext, disabled: busy || !it || !nextPendingAfter(q, i) }, 'Pular ▶'),
+        // item já feito: não há o que "pular", é só ir pro próximo
+        h('button', { class: 'iba-btn', title: 'Vai pro próximo pendente', onclick: actNext, disabled: busy || !it || !nextPendingAfter(q, i) }, it && isDone(it) ? 'Próximo ▶' : 'Pular ▶'),
         h('button', { class: 'iba-btn', title: 'Desfazer', onclick: actUndo, disabled: busy || !app.st.undo.length }, '↶')
       ),
       app.statusEl
@@ -3390,6 +3597,33 @@
     } else jumpTo(c2);
   }
 
+  // "Avançar sozinho" na conversa: quando o item atual passa a respondido/reagido (pelo Responder sem
+  // pular, pelas teclas ou pelos botões do próprio Instagram), marca como feito e vai pro próximo
+  // pendente. O visualizador e o player do celular fazem isso por conta própria (viewerAct, checkPhonePlayer).
+  let curWatch = null; // {id, handled} do item atual no ciclo anterior
+  function checkCurrentHandled() {
+    if (!app.st || !app.st.startConfirmed || app.view !== 'main' || app.loading) return (curWatch = null);
+    const cur = currentItem();
+    if (!cur) return (curWatch = null);
+    const was = curWatch;
+    curWatch = { id: cur.id, handled: cur.handled };
+    if (!was || was.id !== cur.id || was.handled || !cur.handled) return;
+    if (!app.st.settings.autoAdvanceDm || app.viewerActive || app.viewerBusy || app.phonePlayer || app.playerBusy) return;
+    if (!isDone(cur)) {
+      pushUndo(cur.id);
+      app.st.manual[cur.id] = 'd';
+    }
+    const q = queue();
+    const next = nextPendingAfter(q, q.indexOf(cur));
+    if (next) {
+      setStatus(`✓ ${cur.handled} · indo pro próximo`, null, 3000);
+      showItem(next);
+    } else {
+      refreshCurrent();
+      setStatus('🎉 Não há mais pendentes depois deste.', null, 5000);
+    }
+  }
+
   let tickBusy = false;
   async function tick() {
     if (tickBusy) return;
@@ -3467,6 +3701,7 @@
       observeScroller();
       if (!app.loading) refreshFrom(readThread());
       checkPhonePlayer();
+      checkCurrentHandled();
       ensureHighlight();
       ensureHoverButtons();
       ensureReplyBar();
@@ -4181,7 +4416,10 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
       { class: 'iba-row' },
       h('button', { class: 'iba-btn', title: 'Item anterior da fila (P)', onclick: actPrev, disabled: busy || i <= 0 }, '◀'),
       mid,
-      h('button', { class: 'iba-btn', title: 'Pula pro próximo pendente sem marcar (N)', onclick: actNext, disabled: busy || !cur || !nextPendingAfter(q, i) }, 'Pular ▶')
+      // item já feito: não há o que "pular", é só ir pro próximo
+      cur && isDone(cur)
+        ? h('button', { class: 'iba-btn', title: 'Vai pro próximo pendente (N)', onclick: actNext, disabled: busy || !nextPendingAfter(q, i) }, 'Próximo ▶')
+        : h('button', { class: 'iba-btn', title: 'Pula pro próximo pendente sem marcar (N)', onclick: actNext, disabled: busy || !cur || !nextPendingAfter(q, i) }, 'Pular ▶')
     );
   }
   // Estrutura comum dos painéis: cabeçalho, corpo, linha de status e rodapé de atalhos.
@@ -4494,6 +4732,7 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
         box.append(opt('Contar como feitos os itens que você já respondeu ou reagiu', `${nHandled} itens desde o início`, 'autoDone'));
         box.append(opt('Ocultar stories expirados', 'Não dá pra assistir mesmo', 'hideExpired'));
         box.append(opt('Voltar ao item depois de enviar mensagem', 'Quando o item atual estava na tela; o Instagram joga a conversa pro fim', 'holdOnSend'));
+        box.append(opt('Avançar sozinho na conversa', 'Depois de reagir ou responder ao item atual na conversa, marca como feito e vai pro próximo', 'autoAdvanceDm'));
         box.append(opt('Avançar sozinho no visualizador', 'Depois de reagir ou responder por lá, marca como feito e abre o próximo', 'autoAdvance'));
         box.append(
           h(
@@ -4907,11 +5146,43 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     if (u.origin !== location.origin) return false; // externos: o Instagram abre em outra aba
     return !(u.pathname.startsWith('/direct/') || SEL.viewerPath.test(u.pathname));
   }
-  let leaveConfirmed = null; // link liberado pelo usuário no diálogo
+  let leaveConfirmed = null; // link (ou conversa da lista) liberado pelo usuário no diálogo
+  // Nome da conversa aberta (o título no topo dela).
+  function openThreadTitle() {
+    for (const a of document.querySelectorAll('a[aria-label^="Abrir a página de perfil de"], a[aria-label^="Open the profile page of"]')) {
+      const hd = a.querySelector('h1, h2, h3, [role="heading"]');
+      if (hd && !inSnap(hd)) return normText(hd.textContent);
+    }
+    return '';
+  }
+  // Outra conversa na lista da esquerda (lá elas são botões, não links). Devolve {el, name} ou null.
+  function otherThreadRow(target) {
+    const nav = target && target.closest && target.closest('[role="navigation"], nav');
+    if (!nav || !/tópicos|thread/i.test(nav.getAttribute('aria-label') || '')) return null;
+    const btn = target.closest('[role="button"], button');
+    // fora: notas e o seletor de conta do topo da lista
+    if (!btn || !nav.contains(btn) || btn.closest('[role="list"], [role="listitem"], ul, li') || btn.querySelector('h1, h2, h3, [role="heading"]')) return null;
+    const r = btn.getBoundingClientRect();
+    if (r.height < 50 || r.width < 200) return null;
+    const name = normText((btn.innerText || '').split('\n')[0]);
+    if (!name || name === openThreadTitle()) return null; // a própria conversa aberta passa direto
+    return { el: btn, name };
+  }
   window.addEventListener(
     'click',
     (e) => {
       if (!guardActive() || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+      const row = otherThreadRow(e.target);
+      if (row) {
+        if (leaveConfirmed === row.el) {
+          leaveConfirmed = null;
+          return; // segue pra outra conversa
+        }
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        confirmLeave(row.el, row.name);
+        return;
+      }
       const a = e.target && e.target.closest && e.target.closest('a[href]');
       if (!a || a.closest('#iba-root, #iba-confirm') || inSnap(a) || a.target === '_blank') return;
       const href = a.getAttribute('href') || '';
@@ -4927,9 +5198,10 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     true
   );
   // Diálogo próprio (o confirm() do navegador trava a página). "Ficar" é o padrão: Enter, Esc ou clique fora.
-  function confirmLeave(a) {
+  // threadName: em vez de um link, o clique foi noutra conversa da lista (a = o botão dela).
+  function confirmLeave(a, threadName) {
     document.getElementById('iba-confirm')?.remove();
-    const path = new URL(a.href).pathname;
+    const path = threadName ? '' : new URL(a.href).pathname;
     const where = path === '/' ? 'a página inicial' : `${path.replace(/\/$/, '')}`;
     const close = () => {
       ov.remove();
@@ -4955,7 +5227,9 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
         'div',
         { class: 'iba-confirm-box', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Sair da conversa?' },
         h('div', { class: 'iba-h' }, 'Sair da conversa?'),
-        h('p', { class: 'iba-p' }, 'Esse link leva pra ', h('b', null, where), '. Ao voltar, o histórico da conversa vai precisar ser carregado de novo.'),
+        threadName
+          ? h('p', { class: 'iba-p' }, 'Você vai abrir a conversa com ', h('b', null, threadName), '. Ao voltar pra esta, o histórico vai precisar ser carregado de novo.')
+          : h('p', { class: 'iba-p' }, 'Esse link leva pra ', h('b', null, where), '. Ao voltar, o histórico da conversa vai precisar ser carregado de novo.'),
         h('div', { class: 'iba-row' }, leave, stay)
       )
     );
