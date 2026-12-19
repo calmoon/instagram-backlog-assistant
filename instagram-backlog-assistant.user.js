@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram DM Backlog Assistant
 // @namespace    ig-backlog-assistant
-// @version      2.4.0
+// @version      2.4.1
 // @description  Fila dos compartilhamentos recebidos numa DM, do mais antigo pro mais novo, com pulo instantâneo, destaque, progresso salvo e resposta rápida pelo visualizador. Só age no Instagram quando você aciona um botão ou atalho do painel.
 // @homepageURL  https://github.com/calmoon/instagram-backlog-assistant
 // @supportURL   https://github.com/calmoon/instagram-backlog-assistant/issues
@@ -2430,7 +2430,9 @@
     const target = x && (x.closest('[role="button"], button') || x);
     if (target) target.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-    for (let i = 0; i < 25; i++) {
+    // Em conversas longas o modal leva segundos pra sumir depois do "voltar". Clicar na conversa antes
+    // disso fecharia de novo, e o segundo "voltar" sairia da conversa: espera ele sumir de verdade.
+    for (let i = 0; i < 100; i++) {
       await sleep(80);
       if (!viewerDialog()) break;
     }
@@ -5271,6 +5273,33 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     };
   }
   window.addEventListener('popstate', () => setTimeout(onUrlChange, 0));
+
+  // O Instagram fecha o post/reel aberto com history.back(). Se o fechamento for acionado duas vezes
+  // antes de o modal sumir (comum em conversas longas, onde ele demora a desmontar), o segundo "voltar"
+  // tira da conversa e cai na página anterior (ex.: outra conversa). Barra esse segundo "voltar":
+  // já de volta na conversa da fila, com o modal ainda na tela ou logo depois de fechá-lo.
+  let leftViewerAt = 0;
+  let backPendingAt = 0; // um "voltar" pedido e ainda não concluído (o popstate dele não chegou)
+  let lastPath = location.pathname;
+  window.addEventListener('popstate', () => {
+    backPendingAt = 0;
+    if (SEL.viewerPath.test(lastPath) && !SEL.viewerPath.test(location.pathname)) leftViewerAt = Date.now();
+    lastPath = location.pathname;
+  });
+  {
+    const originalBack = history.back;
+    history.back = function (...args) {
+      const onThread = !!(app.pathId && location.pathname.startsWith(`/direct/t/${app.pathId}`));
+      // dois cliques em "fechar" seguidos pedem dois "voltar" antes de o primeiro mudar a URL
+      const repeated = !!(app.pathId && SEL.viewerPath.test(location.pathname) && Date.now() - backPendingAt < 1500);
+      if (repeated || (onThread && (viewerDialog() || Date.now() - leftViewerAt < 4000))) {
+        log('"Voltar" repetido ao fechar o visualizador ignorado (sairia da conversa)');
+        return undefined;
+      }
+      backPendingAt = Date.now();
+      return originalBack.apply(this, args);
+    };
+  }
 
   setInterval(tick, CONFIG.TICK_MS);
   tick();
