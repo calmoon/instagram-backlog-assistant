@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram DM Backlog Assistant
 // @namespace    ig-backlog-assistant
-// @version      2.4.4
+// @version      2.4.5
 // @description  Fila dos compartilhamentos recebidos numa DM, do mais antigo pro mais novo, com pulo instantâneo, destaque, progresso salvo e resposta rápida pelo visualizador. Só age no Instagram quando você aciona um botão ou atalho do painel.
 // @homepageURL  https://github.com/calmoon/instagram-backlog-assistant
 // @supportURL   https://github.com/calmoon/instagram-backlog-assistant/issues
@@ -2405,22 +2405,34 @@
       return false;
     }
     const el = await ensureRendered(item);
-    if (!el) return false;
-    // a mídia é o maior botão dentro da mensagem (o link pequeno é o @autor, que abre o perfil)
-    const media = [...el.querySelectorAll('[role="button"]')].filter((b) => b.getBoundingClientRect().height > 80).sort((a, b) => b.getBoundingClientRect().height - a.getBoundingClientRect().height)[0];
-    if (!media) {
+    // a mensagem não aparece na conversa (o Instagram esconde alguns compartilhamentos, ex.: post apagado)
+    if (!el) return 'missing';
+    // a mídia é o maior botão dentro da mensagem (o link pequeno é o @autor, que abre o perfil); ela tem
+    // dois botões do mesmo tamanho, um dentro do outro: tenta o de fora e, se nada acontecer, o de dentro
+    const big = [...el.querySelectorAll('[role="button"]')].filter((b) => b.getBoundingClientRect().height > 80).sort((a, b) => b.getBoundingClientRect().height - a.getBoundingClientRect().height);
+    if (!big.length) {
       setStatus('Mídia desta mensagem não encontrada.', null, 3500);
       return false;
     }
+    const inner = big.find((b) => !big.some((o) => o !== b && b.contains(o)));
+    const tries = inner && inner !== big[0] ? [big[0], inner] : [big[0]];
     app.viewerFlag = true;
     app.viewerItemId = item.id;
-    media.click();
-    for (let i = 0; i < 30; i++) {
-      await sleep(100);
-      if (viewerDialog()) return true;
+    for (const media of tries) {
+      if (!media.isConnected) continue;
+      media.click();
+      // em conversas longas o Instagram pode levar vários segundos pra montar o post; enquanto a URL já
+      // é a do post, ele está abrindo: espera mais. Sem URL nova em 1,5 s, o clique não pegou
+      for (let i = 0; i < 120; i++) {
+        await sleep(100);
+        if (viewerDialog()) return true;
+        const opening = SEL.viewerPath.test(location.pathname);
+        if (!opening && i >= 15) break;
+      }
+      if (SEL.viewerPath.test(location.pathname)) break; // abriu a URL mas o modal não veio: não clica de novo
     }
     app.viewerFlag = false;
-    setStatus('O visualizador não abriu.', null, 3500);
+    setStatus('O visualizador não abriu; o item está destacado na conversa.', null, 4000);
     return false;
   }
   async function closeViewer() {
@@ -2675,9 +2687,14 @@
     // por 2 s; a pausa (se o clique foi pra pausar), por até 6 s ou até o próximo clique no post
     const restoredAt = Date.now();
     const holdPause = () => s.paused && Date.now() - restoredAt < 6000 && !(viewerClick && viewerClick.at > restoredAt);
+    let placed = false; // o vídeo já chegou ao ponto devolvido: daí em diante, não mexe mais no tempo
     const apply = () => {
       if (!v.isConnected) return;
-      if (Date.now() - restoredAt < 2000 && v.readyState >= 1 && Math.abs(v.currentTime - s.t) > 0.5) v.currentTime = s.t;
+      // só quando o vídeo está atrás do ponto (o Instagram zerou o tempo): à frente é ele tocando a partir
+      // do ponto devolvido, e devolver de novo faria o mesmo trecho repetir (ou, num vídeo curto que deu a
+      // volta, voltar pro ponto de novo)
+      if (!placed && v.readyState >= 1 && v.currentTime >= s.t - 0.5) placed = true;
+      if (!placed && Date.now() - restoredAt < 2000 && v.readyState >= 1) v.currentTime = s.t;
       if (holdPause() && !v.paused) v.pause();
     };
     const events = ['loadedmetadata', 'canplay', 'play', 'playing', 'timeupdate'];
@@ -3029,12 +3046,23 @@
     }
   }
   // Reabre o visualizador num item; se ele não abre no visualizador, destaca na conversa.
+  // Às vezes o Instagram deixa de desenhar a mensagem do item na conversa (não há onde clicar pra abrir):
+  // o item fica como atual e o aviso sugere recarregar a página, que faz a mensagem voltar.
+  const MISSING_MSG = 'O Instagram não está mostrando a mensagem deste item na conversa. Recarregue a página (F5) pra ela voltar.';
   async function reopenOn(item) {
     app.st.currentId = item.id;
     saveState();
-    if (canOpen(item)) return openViewer(item);
-    await jumpTo(item);
-    setStatus('Este item não abre no visualizador; ele está destacado na conversa.', null, 5000);
+    if (!canOpen(item)) {
+      await jumpTo(item);
+      setStatus('Este item não abre no visualizador; ele está destacado na conversa.', null, 5000);
+      return false;
+    }
+    const r = await openViewer(item);
+    if (r === 'missing') {
+      setStatus(MISSING_MSG, null, 12000);
+      return false;
+    }
+    return r;
   }
   // Troca o item mostrado no visualizador.
   function viewerGo(item) {
@@ -3135,7 +3163,7 @@
   const viewerReply = (text) => (normText(text) ? viewerAct('reply', text) : false);
   async function actOpen() {
     const cur = currentItem();
-    if (cur) await openViewer(cur);
+    if (cur && (await openViewer(cur)) === 'missing') setStatus(MISSING_MSG, null, 12000);
   }
 
   /* ---------- player de reels do celular ----------
@@ -3724,6 +3752,11 @@
     const picked = rv && rv.target && app.items.get(rv.target);
     const fromPost = !!(picked && queue().includes(picked));
     const backTo = rv && !rv.target ? app.items.get(rv.itemId) : null;
+    // backlog em dia: a conversa abre normal, no fim (sem carregar histórico nem pular pro último item)
+    if (!fromPost && !backTo && !firstPending()) {
+      render();
+      return;
+    }
     if (fromPost) select(picked);
     else if (!backTo) select(firstPending());
     const cur = backTo || currentItem();
@@ -5286,7 +5319,8 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
    * perfis, links dentro do visualizador…) pede confirmação: voltar exigiria carregar o histórico de novo.
    * Passam direto: outras conversas/caixa de entrada, o visualizador de post/reel, nova aba, links externos.
    * ===================================================================== */
-  const guardActive = () => !!(app.pathId && app.st && app.st.startConfirmed);
+  // (só com item pendente: com o backlog em dia, não há o que perder ao sair)
+  const guardActive = () => !!(app.pathId && app.st && app.st.startConfirmed && queue().some((x) => !isDone(x)));
   function leavesDirect(url) {
     let u;
     try {
