@@ -1,14 +1,21 @@
 // ==UserScript==
 // @name         Instagram DM Backlog Assistant
 // @namespace    ig-backlog-assistant
-// @version      2.2.0
+// @version      2.3.0
 // @description  Fila dos compartilhamentos recebidos numa DM, do mais antigo pro mais novo, com pulo instantâneo, destaque, progresso salvo e resposta rápida pelo visualizador. Só age no Instagram quando você aciona um botão ou atalho do painel.
 // @homepageURL  https://github.com/calmoon/instagram-backlog-assistant
 // @supportURL   https://github.com/calmoon/instagram-backlog-assistant/issues
 // @updateURL    https://raw.githubusercontent.com/calmoon/instagram-backlog-assistant/main/instagram-backlog-assistant.user.js
 // @downloadURL  https://raw.githubusercontent.com/calmoon/instagram-backlog-assistant/main/instagram-backlog-assistant.user.js
 // @match        https://www.instagram.com/*
-// @grant        none
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM.xmlHttpRequest
+// @grant        GM.getValue
+// @grant        GM.setValue
+// @connect      api.github.com
+// @connect      gist.githubusercontent.com
 // @inject-into  page
 // @sandbox      raw
 // @run-at       document-idle
@@ -17,8 +24,12 @@
 
 (function () {
   'use strict';
-  if (window.__IBA_LOADED__) return;
-  window.__IBA_LOADED__ = true;
+  // Com @grant, o gerenciador dá ao script um "window" próprio; a janela de verdade da página é o
+  // unsafeWindow (é nela que ficam o __IBA de depuração e a trava contra rodar duas vezes).
+  /* global unsafeWindow */
+  const pageWindow = typeof unsafeWindow !== 'undefined' && unsafeWindow ? unsafeWindow : window;
+  if (pageWindow.__IBA_LOADED__) return;
+  pageWindow.__IBA_LOADED__ = true;
 
   /* =====================================================================
    * CONFIGURAÇÃO
@@ -554,6 +565,15 @@
     cancelLoad: false,
     located: null,
     test: TEST_N, // > 0 = modo de teste nesta aba
+    phonePlayer: false, // celular: player de reels do Instagram aberto por cima da conversa, num item da fila
+    playerItemId: null, // item da fila aberto nesse player
+    playerBusy: false, // trocando de item no player (fecha, pula, reabre)
+    playerExpanded: false, // mini-barra do player (ou da página do post) aberta; sempre começa recolhida
+    postVisit: null, // celular: {pathId, itemId, target} do post da fila aberto na página dele (/p/…)
+    returnVisit: null, // o postVisit da volta à conversa (resume usa pra decidir onde parar)
+    postBusy: false, // saindo da página do post pela mini-barra (voltando à conversa)
+    playerHandled: false, // o item já estava respondido/reagido quando o player abriu (pro "Avançar sozinho")
+    lastTap: null, // {id, at}: última mensagem tocada (é ela que o player abre)
     ownReply: null, // {target, name, label, thumb}: barra "Respondendo a…" do "Responder sem pular" aberta
     ownSending: false, // enviando a resposta da nossa barra (véu na tela, teclado parado)
     viewerActive: false, // visualizador do Instagram aberto sobre a conversa
@@ -574,17 +594,364 @@
     statusTimer: 0,
     lastSig: '',
   };
-  window.__IBA = app; // para depuração no console
+  pageWindow.__IBA = app; // para depuração no console
   // a seção "Opções" sempre começa recolhida (dá pra abrir; só não é lembrado entre carregamentos)
   app.prefs.open = Object.assign({ filters: false }, app.prefs.open, { options: false });
 
-  const saveState = () => app.pathId && app.st && storage.set('state:' + app.pathId, app.st);
+  function saveState() {
+    // na página de um post da fila (celular) a conversa não está na tela, mas o estado ainda é dela
+    const pathId = app.pathId || (app.view === 'post' && app.postVisit ? app.postVisit.pathId : null);
+    if (!pathId || !app.st) return;
+    const changed = stampChanges(app.st);
+    storage.set('state:' + pathId, app.st);
+    if (changed) scheduleSync(2000);
+  }
   let saveItemsTimer = 0;
   const saveItems = () => {
     clearTimeout(saveItemsTimer);
     saveItemsTimer = setTimeout(() => app.pathId && storage.set('items:' + app.pathId, app.sorted), 400);
   };
   const savePrefs = () => storage.set('prefs', app.prefs);
+
+  /* =====================================================================
+   * SINCRONIZAÇÃO ENTRE APARELHOS (Gist secreto no GitHub do usuário)
+   * O progresso de cada conversa (início, marcações, filtros e opções) vai pra um arquivo JSON num
+   * Gist secreto. Só IDs de mensagem e horários: nada do conteúdo das mensagens. Cada marcação guarda
+   * a hora em que foi feita; ao juntar dois aparelhos, vale a mais recente. O token (só com permissão
+   * de Gist) fica no armazenamento da extensão, não no do Instagram.
+   * As requisições passam pela extensão (GM_xmlhttpRequest): o Instagram bloqueia fetch pra outros sites.
+   * ===================================================================== */
+  const SYNC = {
+    file: TEST_N ? 'instagram-backlog.test.json' : 'instagram-backlog.json',
+    files: ['instagram-backlog.json', 'instagram-backlog.test.json'],
+    desc: 'Instagram Backlog Assistant — sincronização (não editar à mão)',
+    api: 'https://api.github.com',
+    tokenUrl: 'https://github.com/settings/tokens/new?scopes=gist&description=Instagram%20Backlog%20Assistant',
+    keys: ['startTs', 'startConfirmed', 'startAt', 'settings', 'settingsAt', 'manual', 'manualAt', 'resetAt'],
+  };
+  /* global GM_xmlhttpRequest, GM_getValue, GM_setValue, GM */
+  const gmApi = {
+    xhr:
+      typeof GM_xmlhttpRequest === 'function'
+        ? GM_xmlhttpRequest
+        : typeof GM !== 'undefined' && GM && typeof GM.xmlHttpRequest === 'function'
+          ? (o) => GM.xmlHttpRequest(o)
+          : null,
+    async get(k, d) {
+      try {
+        if (typeof GM_getValue === 'function') return GM_getValue(k, d);
+        if (typeof GM !== 'undefined' && GM && GM.getValue) return await GM.getValue(k, d);
+      } catch (e) {
+        /* sem armazenamento da extensão */
+      }
+      return d;
+    },
+    async set(k, v) {
+      try {
+        if (typeof GM_setValue === 'function') return GM_setValue(k, v);
+        if (typeof GM !== 'undefined' && GM && GM.setValue) return await GM.setValue(k, v);
+      } catch (e) {
+        /* sem armazenamento da extensão */
+      }
+    },
+  };
+  const sync = { token: '', gistId: '', user: '', running: null, again: false, timer: 0, lastAt: 0, error: '', statusEl: null };
+  (async () => {
+    sync.token = (await gmApi.get('syncToken', '')) || '';
+    sync.gistId = (await gmApi.get('syncGist', '')) || '';
+    sync.user = (await gmApi.get('syncUser', '')) || '';
+    if (sync.token) scheduleSync(500);
+  })();
+
+  // JSON com as chaves em ordem: comparar dois estados sem depender da ordem dos campos.
+  const canon = (v) =>
+    JSON.stringify(v, (k, x) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.keys(x).sort().reduce((o, key) => ((o[key] = x[key]), o), {}) : x));
+  const syncPart = (st) => Object.fromEntries(SYNC.keys.filter((k) => st && st[k] !== undefined && st[k] !== null).map((k) => [k, st[k]]));
+
+  // Hora de cada mudança: compara o estado com a última versão salva (ou carregada) desta conversa.
+  let stSnap = null;
+  const snapOf = (st) => ({ manual: Object.assign({}, st.manual), settings: JSON.stringify(st.settings), start: `${st.startTs}|${st.startConfirmed}` });
+  function stampChanges(st) {
+    const now = Date.now();
+    const prev = stSnap || { manual: {}, settings: null, start: null };
+    let changed = false;
+    st.manualAt = st.manualAt || {};
+    for (const id of new Set([...Object.keys(prev.manual), ...Object.keys(st.manual)])) {
+      if (prev.manual[id] !== st.manual[id]) {
+        st.manualAt[id] = now;
+        changed = true;
+      }
+    }
+    if (JSON.stringify(st.settings) !== prev.settings) {
+      st.settingsAt = now;
+      changed = true;
+    }
+    if (`${st.startTs}|${st.startConfirmed}` !== prev.start) {
+      st.startAt = now;
+      changed = true;
+    }
+    stSnap = snapOf(st);
+    return changed;
+  }
+
+  // Junta o progresso de dois aparelhos. Em cada parte vale a mudança mais recente; empatado (dados
+  // de antes da sincronização, sem hora), vale o lado que tem o dado. "Zerar" apaga tudo que é anterior.
+  function mergeThread(L, R) {
+    const out = {};
+    const resetAt = Math.max(L.resetAt || 0, R.resetAt || 0);
+    const newer = (ka, has) => ((R[ka] || 0) > (L[ka] || 0) ? R : (L[ka] || 0) > (R[ka] || 0) ? L : has(L) ? L : R);
+    const S = newer('startAt', (x) => x.startConfirmed);
+    if (S.startTs != null) out.startTs = S.startTs;
+    if (S.startConfirmed) out.startConfirmed = true;
+    if (L.startAt || R.startAt) out.startAt = Math.max(L.startAt || 0, R.startAt || 0);
+    const T = newer('settingsAt', (x) => !!x.settings);
+    if (T.settings) out.settings = T.settings;
+    if (L.settingsAt || R.settingsAt) out.settingsAt = Math.max(L.settingsAt || 0, R.settingsAt || 0);
+    out.manual = {};
+    out.manualAt = {};
+    const lm = L.manual || {};
+    const rm = R.manual || {};
+    const la = L.manualAt || {};
+    const ra = R.manualAt || {};
+    for (const id of new Set([...Object.keys(lm), ...Object.keys(la), ...Object.keys(rm), ...Object.keys(ra)])) {
+      const ta = la[id] || 0;
+      const tb = ra[id] || 0;
+      const ts = Math.max(ta, tb);
+      if (resetAt && ts <= resetAt) continue;
+      const v = tb > ta ? rm[id] : ta > tb ? lm[id] : lm[id] !== undefined ? lm[id] : rm[id];
+      if (v) out.manual[id] = v;
+      if (ts) out.manualAt[id] = ts; // sem valor e com hora = desmarcado (vale contra o outro aparelho)
+    }
+    if (resetAt) out.resetAt = resetAt;
+    return out;
+  }
+
+  function gh(method, path, body) {
+    return new Promise((resolve, reject) => {
+      gmApi.xhr({
+        method,
+        url: SYNC.api + path,
+        headers: Object.assign(
+          { Authorization: `Bearer ${sync.token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' },
+          body ? { 'Content-Type': 'application/json' } : {}
+        ),
+        data: body ? JSON.stringify(body) : undefined,
+        timeout: 20000,
+        onload: (r) => {
+          let json = null;
+          try {
+            json = JSON.parse(r.responseText);
+          } catch (e) {
+            /* resposta sem JSON */
+          }
+          resolve({ status: r.status, json });
+        },
+        onerror: () => reject(new Error('sem conexão com o GitHub')),
+        ontimeout: () => reject(new Error('o GitHub demorou demais pra responder')),
+      });
+    });
+  }
+  const httpError = (r) => new Error(r.status === 401 ? 'token inválido ou expirado' : r.status === 403 ? 'o token não tem permissão de Gist' : `GitHub respondeu ${r.status}`);
+
+  async function findGist() {
+    const r = await gh('GET', '/gists?per_page=100');
+    if (r.status !== 200) throw httpError(r);
+    const g = (r.json || []).find((x) => x.description === SYNC.desc || SYNC.files.some((f) => x.files && x.files[f]));
+    sync.gistId = g ? g.id : '';
+    if (sync.gistId) await gmApi.set('syncGist', sync.gistId);
+  }
+  async function readRemote() {
+    if (!sync.gistId) await findGist();
+    if (!sync.gistId) return null;
+    const r = await gh('GET', `/gists/${sync.gistId}`);
+    if (r.status === 404) {
+      sync.gistId = '';
+      await gmApi.set('syncGist', '');
+      return null;
+    }
+    if (r.status !== 200) throw httpError(r);
+    const f = r.json && r.json.files && r.json.files[SYNC.file];
+    if (!f) return null;
+    let content = f.content;
+    if (f.truncated && f.raw_url) {
+      content = await new Promise((resolve, reject) =>
+        gmApi.xhr({ method: 'GET', url: f.raw_url, timeout: 20000, onload: (x) => resolve(x.responseText), onerror: () => reject(new Error('sem conexão com o GitHub')) })
+      );
+    }
+    return JSON.parse(content);
+  }
+  async function writeRemote(doc) {
+    const files = { [SYNC.file]: { content: JSON.stringify(doc) } };
+    if (sync.gistId) {
+      const r = await gh('PATCH', `/gists/${sync.gistId}`, { files });
+      if (r.status !== 200) throw httpError(r);
+      return;
+    }
+    const r = await gh('POST', '/gists', { description: SYNC.desc, public: false, files });
+    if (r.status !== 201) throw httpError(r);
+    sync.gistId = r.json.id;
+    await gmApi.set('syncGist', sync.gistId);
+  }
+  const localThreadIds = () => {
+    const pre = STORE_PREFIX + 'state:';
+    const ids = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(pre)) ids.push(k.slice(pre.length));
+    }
+    return ids;
+  };
+  // Grava no aparelho o resultado da junção. Na conversa aberta, atualiza a tela (e, se a fila
+  // chegou agora de outro aparelho, já abre o painel nela).
+  function applyMerged(id, M) {
+    if (id !== app.pathId) {
+      storage.set('state:' + id, normalizeState(Object.assign(storage.get('state:' + id, null) || {}, M)));
+      return;
+    }
+    const was = app.st;
+    const wasConfirmed = !!(was && was.startConfirmed);
+    app.st = normalizeState(Object.assign(was || {}, M));
+    if (!M.resetAt) delete app.st.resetAt;
+    storage.set('state:' + id, app.st);
+    stSnap = snapOf(app.st);
+    if (!wasConfirmed && app.st.startConfirmed && (app.view === 'pill' || app.view === 'setup')) {
+      app.view = 'main';
+      render();
+      resume();
+      return;
+    }
+    if (wasConfirmed && !app.st.startConfirmed) app.view = 'pill';
+    render();
+    ensureHighlight();
+  }
+  async function runSync() {
+    if (!sync.token || !gmApi.xhr) return;
+    if (sync.running) {
+      sync.again = true;
+      return;
+    }
+    clearTimeout(sync.timer);
+    sync.running = (async () => {
+      try {
+        const remote = await readRemote();
+        const threads = (remote && remote.threads) || {};
+        const out = { v: 1, threads: {} };
+        let remoteChanged = !remote;
+        for (const id of new Set([...localThreadIds(), ...Object.keys(threads)])) {
+          const L = syncPart(id === app.pathId && app.st ? app.st : storage.get('state:' + id, null));
+          const R = threads[id] || {};
+          const M = mergeThread(L, R);
+          out.threads[id] = M;
+          if (canon(M) !== canon(R)) remoteChanged = true;
+          if (canon(M) !== canon(L)) applyMerged(id, M);
+        }
+        if (remoteChanged) {
+          out.updated = Date.now();
+          await writeRemote(out);
+        }
+        sync.lastAt = Date.now();
+        sync.error = '';
+      } catch (e) {
+        sync.error = e.message || String(e);
+        log('Sincronização falhou:', sync.error);
+      } finally {
+        sync.running = null;
+        paintSync();
+        if (sync.again) {
+          sync.again = false;
+          scheduleSync(300);
+        }
+      }
+    })();
+    return sync.running;
+  }
+  function scheduleSync(ms) {
+    if (!sync.token || !gmApi.xhr) return;
+    clearTimeout(sync.timer);
+    sync.timer = setTimeout(runSync, ms);
+  }
+  // Busca o que o outro aparelho fez ao voltar pra aba (e a cada 2 min com ela aberta); ao sair
+  // dela (trocar de app no celular, fechar), envia o que estiver pendente na hora.
+  document.addEventListener('visibilitychange', () => scheduleSync(document.visibilityState === 'visible' ? 300 : 0));
+  setInterval(() => document.visibilityState === 'visible' && scheduleSync(0), 2 * 60 * 1000);
+
+  async function connectSync(token) {
+    token = String(token || '').trim();
+    if (!token) return;
+    sync.token = token;
+    sync.error = '';
+    try {
+      const r = await gh('GET', '/user');
+      if (r.status !== 200) throw httpError(r);
+      sync.user = (r.json && r.json.login) || '';
+      sync.gistId = '';
+      await gmApi.set('syncToken', token);
+      await gmApi.set('syncUser', sync.user);
+      await gmApi.set('syncGist', '');
+      setStatus('Sincronização ligada.', null, 3000);
+      render();
+      await runSync();
+    } catch (e) {
+      sync.token = '';
+      setStatus(`Não foi possível conectar: ${e.message}.`, null, 6000);
+      render();
+    }
+  }
+  async function disconnectSync() {
+    sync.token = '';
+    sync.user = '';
+    sync.gistId = '';
+    sync.error = '';
+    clearTimeout(sync.timer);
+    await gmApi.set('syncToken', '');
+    await gmApi.set('syncUser', '');
+    await gmApi.set('syncGist', '');
+    setStatus('Sincronização desligada neste aparelho.', null, 3500);
+    render();
+  }
+  function syncStatusText() {
+    if (sync.running) return 'Sincronizando…';
+    if (sync.error) return `⚠️ ${sync.error}`;
+    if (sync.lastAt) return `Sincronizado às ${new Date(sync.lastAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`;
+    return 'Aguardando a primeira sincronização';
+  }
+  function paintSync() {
+    if (sync.statusEl && sync.statusEl.isConnected) sync.statusEl.textContent = syncStatusText();
+  }
+  // Seção "Sincronização" dentro de Opções.
+  function syncSection() {
+    const box = h('div', { class: 'iba-sync' }, h('div', { class: 'iba-sync-t' }, 'Sincronizar entre aparelhos'));
+    if (!gmApi.xhr) {
+      box.append(h('small', null, 'Indisponível neste gerenciador de scripts (falta GM_xmlhttpRequest).'));
+      return box;
+    }
+    if (!sync.token) {
+      const input = h('input', { type: 'password', class: 'iba-sync-in', placeholder: 'Cole o token aqui', autocomplete: 'off' });
+      input.addEventListener('keydown', (e) => e.key === 'Enter' && connectSync(input.value));
+      box.append(
+        h(
+          'small',
+          null,
+          'Guarda o progresso num Gist secreto do seu GitHub (só IDs e horários). Crie um token só com permissão de Gist e cole aqui, uma vez em cada aparelho. ',
+          h('a', { href: SYNC.tokenUrl, target: '_blank', rel: 'noopener' }, 'Criar token')
+        ),
+        h('div', { class: 'iba-row' }, input, h('button', { class: 'iba-btn sm', onclick: () => connectSync(input.value) }, 'Conectar'))
+      );
+      return box;
+    }
+    sync.statusEl = h('small', { class: 'iba-sync-st' }, syncStatusText());
+    box.append(
+      h('small', null, `Conectado${sync.user ? ' como @' + sync.user : ''}.`),
+      sync.statusEl,
+      h(
+        'div',
+        { class: 'iba-row' },
+        h('button', { class: 'iba-btn sm', onclick: () => runSync() }, '⟳ Sincronizar agora'),
+        h('button', { class: 'iba-btn sm', onclick: disconnectSync }, 'Desconectar')
+      )
+    );
+    return box;
+  }
 
   function isDone(it) {
     const m = app.st.manual[it.id];
@@ -732,14 +1099,32 @@
         continue;
       }
       const r = e.getBoundingClientRect();
-      const s = sc.getBoundingClientRect();
-      const tooTall = r.height > s.height - 40;
-      const drift = tooTall ? r.top - (s.top + 20) : r.top + r.height / 2 - (s.top + s.height / 2);
+      const v = visibleBox(sc);
+      const tooTall = r.height > v.height - 40;
+      const drift = tooTall ? r.top - (v.top + 20) : r.top + r.height / 2 - (v.top + v.height / 2);
       if (Math.abs(drift) > 24) {
         stable = 0;
-        e.scrollIntoView({ block: tooTall ? 'start' : 'center', behavior: 'instant' });
+        placeInView(sc, e);
       } else stable++;
     }
+  }
+  // Parte da conversa que dá pra ver: no celular, o painel em barra cobre a parte de baixo.
+  function visibleBox(sc) {
+    const s = sc.getBoundingClientRect();
+    let bottom = s.bottom;
+    const p = isPhone() && document.querySelector('#iba-root > .iba-panel');
+    if (p) {
+      const pr = p.getBoundingClientRect();
+      if (pr.height && pr.top < bottom && pr.top > s.top + 80) bottom = pr.top;
+    }
+    return { top: s.top, height: bottom - s.top };
+  }
+  // Centraliza a mensagem na parte visível (ou mostra o começo dela, se for mais alta que a tela).
+  function placeInView(sc, el) {
+    const v = visibleBox(sc);
+    const r = el.getBoundingClientRect();
+    const want = r.height > v.height - 40 ? v.top + 20 : v.top + (v.height - r.height) / 2;
+    sc.scrollTop += r.top - want;
   }
   // rolagem feita pelo usuário cancela o "segurar posição"
   for (const type of ['wheel', 'touchmove']) window.addEventListener(type, () => (app.userScrolledAt = Date.now()), { passive: true, capture: true });
@@ -773,7 +1158,7 @@
       }
       const el = findRendered(sc, item.id);
       if (el) {
-        el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+        placeInView(sc, el);
         ensureHighlight();
         await holdPosition(sc, item, t, idx, token);
         if (token !== app.jumpToken) return false;
@@ -872,6 +1257,8 @@
     if (!item) return;
     app.st.currentId = item.id;
     if (app.viewerActive) viewerGo(item);
+    else if (app.view === 'post') postGo(item);
+    else if (app.phonePlayer) playerGo(item);
     else go(item);
   }
   // Atualiza a tela depois de mudar o estado do item atual sem trocar de item.
@@ -880,11 +1267,18 @@
     render();
     ensureHighlight();
   }
+  // Item em que os botões agem: o aberto no visualizador, no player ou na página do post (abrir um
+  // item tocando nele não muda o item atual da fila), senão o atual.
+  function actingItem(q = queue()) {
+    const id = app.viewerActive ? app.viewerItemId : app.view === 'post' && app.postVisit ? app.postVisit.itemId : app.phonePlayer ? app.playerItemId : null;
+    const it = id && app.items.get(id);
+    return it && q.includes(it) ? it : currentItem(q);
+  }
   // Feito: marca como feito e vai pro próximo pendente (no fim da fila, volta aos que foram pulados).
   // No visualizador, com texto no campo de resposta, envia a resposta antes (e só avança se enviou).
   async function actDone() {
     const q = queue();
-    const cur = currentItem(q);
+    const cur = actingItem(q);
     if (!cur) return;
     if (app.viewerActive && !isDone(cur) && normText(app.viewerDraft)) {
       const r = await viewerAct('reply', app.viewerDraft, { forceAdvance: true });
@@ -906,7 +1300,7 @@
   }
   function actNext() {
     const q = queue();
-    const cur = currentItem(q);
+    const cur = actingItem(q);
     if (!cur) return;
     const target = nextPendingAfter(q, q.indexOf(cur));
     if (target) showItem(target);
@@ -914,7 +1308,7 @@
   }
   function actPrev() {
     const q = queue();
-    const i = q.indexOf(currentItem(q));
+    const i = q.indexOf(actingItem(q));
     if (i > 0) showItem(q[i - 1]);
     else setStatus('Este é o primeiro item da fila.', null, 3000);
   }
@@ -928,13 +1322,14 @@
     else app.st.manual[u.id] = u.prev;
     const it = app.items.get(u.id);
     if (it && !eligible(it)) setStatus('O item desfeito está oculto pelos filtros.', null, 4000);
-    // no visualizador, desfazer no próprio item não precisa reabrir
-    if (app.viewerActive && u.id === app.st.currentId) refreshCurrent();
+    // no visualizador (ou no player / página do post do celular), desfazer no próprio item não precisa reabrir
+    const open = app.viewerActive || app.phonePlayer || app.view === 'post';
+    if (open && it && u.id === (actingItem() || {}).id) refreshCurrent();
     else showItem(it || currentItem());
   }
   // Alterna feito/pendente sem sair do item (o "↶ Desmarcar" do botão verde).
   function actToggle() {
-    const cur = currentItem();
+    const cur = actingItem();
     if (!cur) return;
     pushUndo(cur.id);
     app.st.manual[cur.id] = isDone(cur) ? 'p' : 'd';
@@ -1225,9 +1620,18 @@
     if (!sec) return;
     const x = h(
       'div',
-      { class: 'iba-rb-x', role: 'button', tabindex: '0', 'aria-label': 'Cancelar resposta (Backlog)', onclick: () => cancelOwnReply() },
+      { class: 'iba-rb-x', role: 'button', tabindex: '0', 'aria-label': 'Cancelar resposta (Backlog)' },
       closeIcon()
     );
+    // fecha já no início do toque: a barra fica dentro do contêiner da caixa de mensagem, e o
+    // Instagram jogaria o foco pra caixa (no celular, o teclado abriria e o painel sumiria)
+    x.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      cancelOwnReply();
+    });
+    x.addEventListener('keydown', (e) => (e.key === 'Enter' || e.key === ' ') && cancelOwnReply());
     const bar = h(
       'div',
       // estilo pela classe: a cópia estática da tela (véu do envio) tira os ids dos elementos
@@ -1239,6 +1643,8 @@
         h('div', { class: 'iba-rb-end' }, r.thumb ? h('div', { class: 'iba-rb-thumb' }, h('img', { src: r.thumb, alt: '' })) : '', x)
       )
     );
+    // toques na barra não chegam ao contêiner da caixa (o Instagram focaria a caixa)
+    for (const type of ['pointerdown', 'mousedown', 'mouseup', 'click']) bar.addEventListener(type, (e) => e.stopPropagation());
     // linha de cima com 1 pixel físico, como a da barra nativa
     bar.style.setProperty('--iba-hair', `${1 / (window.devicePixelRatio || 1)}px`);
     withAnchorKept(() => {
@@ -1254,13 +1660,20 @@
     if (app.ownSending) return;
     app.ownReply = null;
     hideReplyBar();
+    // no celular, cancelar fecha o teclado e o painel volta
+    if (isPhone()) {
+      const box = composerBox();
+      if (box && document.activeElement === box && !normText(box.innerText)) box.blur();
+    }
   }
   // Mantém a barra na tela (o React pode recriar a seção da caixa de mensagem).
   function ensureReplyBar() {
     if (!app.ownReply || app.ownSending) return;
     const bar = document.getElementById('iba-replybar');
+    if (!bar || !bar.isConnected) return showReplyBar();
+    // a seção da caixa foi recriada: muda a mesma barra de lugar (recriar perderia um toque em andamento)
     const sec = composerSection();
-    if (!bar || !bar.isConnected || (sec && bar.nextElementSibling !== sec)) showReplyBar();
+    if (sec && sec !== bar && bar.nextElementSibling !== sec && !bar.contains(sec)) withAnchorKept(() => sec.parentElement.insertBefore(bar, sec));
   }
   // Ícone X igual ao da barra nativa (montado por DOM: o Instagram usa Trusted Types, sem innerHTML).
   function closeIcon() {
@@ -1541,13 +1954,7 @@
     const src = relaySource();
     const rec = src && src.get(RELAY.messagePrefix + id);
     const it = app.msgToItem.get(id);
-    // se a mensagem é (ou acompanha) um item da fila, ele vira o item atual
-    if (it && app.st && app.st.startConfirmed && queue().includes(it) && app.st.currentId !== it.id) {
-      app.st.currentId = it.id;
-      saveState();
-      render();
-      ensureHighlight();
-    }
+    // (responder uma mensagem não muda o item atual da fila)
     replyWithoutJump({ id, ts: rec ? +rec.timestamp_ms : it ? it.ts : Date.now() }, article);
   }
 
@@ -1604,17 +2011,24 @@
   let hoverTipTimer = 0;
   function showHoverTip(anchor, text) {
     hideHoverTip();
+    if (isTouch()) return; // no toque não há hover: o "toque" viraria um balão preso na tela
     hoverTipTimer = setTimeout(() => {
       if (!anchor.isConnected) return;
-      const tip = h('div', { id: 'iba-tip', role: 'tooltip' }, h('div', { class: 'iba-tip-arrow' }), text);
+      const arrow = h('div', { class: 'iba-tip-arrow' });
+      const tip = h('div', { id: 'iba-tip', role: 'tooltip' }, arrow, text);
       document.body.appendChild(tip);
       const a = anchor.getBoundingClientRect();
-      const th = tip.getBoundingClientRect().height;
+      const tr = tip.getBoundingClientRect();
       const gap = 21; // distância do botão ao balão, igual à do Instagram
-      const below = a.bottom + gap + th <= window.innerHeight - 8;
+      const below = a.bottom + gap + tr.height <= window.innerHeight - 8;
       tip.classList.toggle('above', !below);
-      tip.style.left = `${a.left + a.width / 2}px`;
-      tip.style.top = `${below ? a.bottom + gap : a.top - gap - th}px`;
+      // centralizado no botão, mas sem sair da tela; a setinha continua apontando pro botão
+      const ax = a.left + a.width / 2;
+      const vw = document.documentElement.clientWidth;
+      const cx = Math.min(vw - 8 - tr.width / 2, Math.max(8 + tr.width / 2, ax));
+      tip.style.left = `${cx}px`;
+      tip.style.top = `${below ? a.bottom + gap : a.top - gap - tr.height}px`;
+      arrow.style.left = `${ax - (cx - tr.width / 2) - 7.5}px`;
     }, 120);
   }
   function hideHoverTip() {
@@ -1873,10 +2287,21 @@
     const m = d && largestMedia(d);
     return m && m.tagName === 'VIDEO' && isShown(m) && isFinite(m.duration) && m.duration > 0 ? m : null;
   }
+  // Celular: o reel abre num player de tela cheia por cima da conversa, sem modal nem mudança de URL.
+  // Deslizando, ele segue com reels sugeridos pelo Instagram; o vídeo "atual" é o que ocupa a tela.
+  function phoneReelVideo() {
+    if (!isPhone() || !app.pathId) return null;
+    for (const v of document.querySelectorAll('video')) {
+      const r = v.getBoundingClientRect();
+      if (r.width >= window.innerWidth * 0.9 && r.height >= window.innerHeight * 0.6 && r.top > -r.height / 2 && r.top < window.innerHeight / 2 && isFinite(v.duration) && v.duration > 0) return v;
+    }
+    return null;
+  }
+  const currentVideo = () => (app.viewerActive ? (app.viewerBusy ? null : viewerVideo()) : phoneReelVideo());
   const wantedRate = () => app.prefs.videoRate || 1;
   let vctl = null; // {el, bar, rail, fill, knob, time, rateBtn, menu, video, dragging, raf, shown}
   function ensureVideoControls() {
-    const v = app.viewerActive && !app.viewerBusy ? viewerVideo() : null;
+    const v = currentVideo();
     if (!v) return removeVideoControls();
     if (!vctl) buildVideoControls();
     vctl.video = v;
@@ -1978,17 +2403,30 @@
   function videoFrame() {
     if (!vctl) return;
     vctl.raf = requestAnimationFrame(videoFrame);
+    // no feed de reels do celular o vídeo atual muda ao deslizar; no visualizador, só quando ele troca
     let v = vctl.video;
-    if (!v || !v.isConnected) v = vctl.video = viewerVideo();
+    if (!app.viewerActive || !v || !v.isConnected) v = vctl.video = currentVideo();
     if (!v) return removeVideoControls();
     if (Math.abs(v.playbackRate - wantedRate()) > 0.01) v.playbackRate = wantedRate();
     const r = v.getBoundingClientRect();
     const st = vctl.el.style;
-    const h64 = 64;
-    st.left = `${r.left}px`;
-    st.top = `${r.bottom - h64}px`;
-    st.width = `${r.width}px`;
-    st.height = `${h64}px`;
+    const phone = !app.viewerActive;
+    vctl.el.classList.toggle('iba-vc-phone', phone);
+    if (phone) {
+      // compacto, logo acima da caixa "Responda a…" do player (abaixo da linha do áudio)
+      const reply = playerReplyBox();
+      const bottom = reply ? reply.getBoundingClientRect().top : r.bottom;
+      st.left = `${r.left}px`;
+      st.top = `${bottom - 22}px`;
+      st.width = `${r.width}px`;
+      st.height = '22px';
+    } else {
+      const h64 = 64;
+      st.left = `${r.left}px`;
+      st.top = `${r.bottom - h64}px`;
+      st.width = `${r.width}px`;
+      st.height = `${h64}px`;
+    }
     paintVideoControls(false);
   }
 
@@ -2286,16 +2724,366 @@
     const cur = currentItem();
     if (cur) await openViewer(cur);
   }
+
+  /* ---------- player de reels do celular ----------
+   * No celular o reel abre num player de tela cheia por cima da conversa (sem modal nem URL nova); ele
+   * já tem resposta e reações do Instagram pra mensagem. Aqui entra uma mini-barra da fila no topo
+   * (◀ / Feito ▶ / Pular ▶ / ↶): trocar de item fecha o player, pula na conversa e reabre no próximo,
+   * por baixo do véu. Posts no celular abrem numa página separada, então neles o player não reabre:
+   * o item fica destacado na conversa. */
+  const PLAYER_TYPES = new Set(['reel', 'video']);
+  // (a cópia da tela usada no véu também tem essa caixa: não conta)
+  const playerReplyBox = () => realOnes('[placeholder^="Responda a"], [placeholder^="Reply to"]').find((x) => x.getBoundingClientRect().height > 0) || null;
+  const phonePlayerOpen = () => isPhone() && !!phoneReelVideo() && !!playerReplyBox();
+  // a mensagem tocada por último é a que o player abre
+  window.addEventListener(
+    'pointerdown',
+    (e) => {
+      const a = e.target && e.target.closest && e.target.closest(SEL.message);
+      const id = a && !a.closest('#iba-root') && msgIdOfEl(a);
+      if (id) app.lastTap = { id, at: Date.now() };
+      // toque no × do player: a pílula já começa a sumir, junto com a animação de fechar do Instagram
+      if (app.phonePlayer && !app.playerBusy) {
+        const b = playerBackButton();
+        if (b && (b === e.target || b.contains(e.target))) startPillClose();
+      }
+      // o player pode abrir (toque numa mensagem) ou fechar (toque com ele aberto): confere a cada 60 ms
+      // por uns segundos, em vez de esperar o ciclo de 1 s (só o player, sem reler a conversa)
+      if (isPhone() && (id || app.phonePlayer)) watchPlayer();
+    },
+    true
+  );
+  let watchTimer = 0;
+  function watchPlayer() {
+    clearTimeout(watchTimer);
+    let n = 0;
+    const run = () => {
+      // (checkPhonePlayer também reposiciona a pílula conforme o cabeçalho do player assenta)
+      if (app.pathId) checkPhonePlayer();
+      if (++n < 45) watchTimer = setTimeout(run, 60);
+    };
+    watchTimer = setTimeout(run, 60);
+  }
+  // Toque sintético completo (o Instagram móvel reage a eventos de ponteiro, não só ao click).
+  function tapEl(el) {
+    const r = el.getBoundingClientRect();
+    const o = { bubbles: true, cancelable: true, composed: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, button: 0, pointerId: 1, pointerType: 'touch', isPrimary: true };
+    el.dispatchEvent(new PointerEvent('pointerdown', o));
+    el.dispatchEvent(new MouseEvent('mousedown', o));
+    el.dispatchEvent(new PointerEvent('pointerup', o));
+    el.dispatchEvent(new MouseEvent('mouseup', o));
+    el.dispatchEvent(new MouseEvent('click', o));
+  }
+  // Botão "Fechar" (×) do player: o do canto superior esquerdo que está por cima de tudo (o "Voltar" da
+  // conversa fica no mesmo canto, só que por baixo do player).
+  function playerBackButton() {
+    for (const s of document.querySelectorAll('svg[aria-label="Fechar"], svg[aria-label="Close"]')) {
+      const r = s.getBoundingClientRect();
+      if (!r.width || r.top > 80 || inSnap(s)) continue;
+      const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      if (top && (top === s || s.contains(top))) return s.closest('[role="button"], button, a') || s;
+    }
+    return null;
+  }
+  // b: o × achado antes do véu cobrir a tela (com o véu, "o que está por cima" seria ele)
+  async function closePhonePlayer(b = playerBackButton()) {
+    if (b) tapEl(b);
+    for (let i = 0; i < 30 && phonePlayerOpen(); i++) await sleep(100);
+    return !phonePlayerOpen();
+  }
+  // Botão de som (mudo/com som) no cabeçalho do player: o que está por cima, no canto superior direito.
+  function playerMuteRect() {
+    for (const s of document.querySelectorAll('svg[aria-label]')) {
+      if (!/áudio|audio|som\b|sound/i.test(s.getAttribute('aria-label') || '') || inSnap(s)) continue;
+      const r = s.getBoundingClientRect();
+      if (!r.width || r.top > 90 || r.left < window.innerWidth / 2) continue;
+      const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      if (!top || !(top === s || s.contains(top) || top.contains(s))) continue;
+      return (s.closest('[role="button"], button') || s).getBoundingClientRect();
+    }
+    return null;
+  }
+  // O botão de som só quando parado: o player entra deslizando da direita, e medir no meio do
+  // caminho deixaria a pílula em cima dele. Parado = mesma posição há pelo menos 50 ms.
+  let muteSeen = null;
+  function settledMuteRect() {
+    const r = playerMuteRect();
+    if (!r || r.right > window.innerWidth) {
+      muteSeen = null;
+      return null;
+    }
+    const now = Date.now();
+    if (!muteSeen || Math.abs(muteSeen.left - r.left) >= 1 || Math.abs(muteSeen.top - r.top) >= 1) {
+      muteSeen = { left: r.left, top: r.top, since: now };
+      return null;
+    }
+    return now - muteSeen.since >= 50 ? r : null;
+  }
+  function enterPlayer(id) {
+    const it = app.items.get(id);
+    app.phonePlayer = true;
+    app.playerItemId = id;
+    app.playerHandled = !!(it && it.handled);
+    watchPlayer(); // o player entra deslizando: acompanha até assentar (vale também pro Feito/Pular)
+  }
+  // Toque no × do player: esconde a pílula já; ela reaparece na barra da conversa quando o player
+  // terminar de fechar (render) ou, se ele não fechar, de volta no cabeçalho do player (applyPos).
+  function startPillClose() {
+    const root = document.getElementById('iba-root');
+    const pill = root && !app.playerExpanded && root.querySelector(':scope > .iba-pill:not(.iba-ghost)');
+    if (!pill) return;
+    root.dataset.spot = 'closing';
+    root.dataset.pendingAt = String(Date.now());
+    hidePill(pill, true);
+  }
+  async function openPhonePlayer(item) {
+    const el = await ensureRendered(item);
+    // a mídia tem dois botões do mesmo tamanho, um dentro do outro: o de fora é a bolha da mensagem
+    // (toque, toque duplo = curtir); o de dentro é o que abre o player
+    const big = el ? [...el.querySelectorAll('[role="button"]')].filter((b) => b.getBoundingClientRect().height > 80) : [];
+    const media = big.find((b) => !big.some((o) => o !== b && b.contains(o)));
+    if (!media) return false;
+    app.lastTap = { id: item.id, at: Date.now() };
+    media.click();
+    for (let i = 0; i < 40; i++) {
+      await sleep(100);
+      if (phonePlayerOpen()) {
+        enterPlayer(item.id);
+        return true;
+      }
+    }
+    return false;
+  }
+  // Troca o item do player (fecha, pula na conversa, reabre), por baixo do véu.
+  async function playerGo(item) {
+    if (!item || app.playerBusy) return;
+    app.playerBusy = true;
+    const close = playerBackButton();
+    render();
+    await showBusy(PLAYER_TYPES.has(item.type) && !item.unav ? 'Abrindo…' : 'Voltando à conversa…', { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight });
+    try {
+      await closePhonePlayer(close);
+      app.phonePlayer = false;
+      app.st.currentId = item.id;
+      saveState();
+      if (PLAYER_TYPES.has(item.type) && !item.unav) {
+        if (!(await openPhonePlayer(item))) {
+          await jumpTo(item);
+          setStatus('O reel não abriu; ele está destacado na conversa.', null, 4000);
+        }
+      } else await jumpTo(item);
+    } finally {
+      app.playerBusy = false;
+      hideBusy();
+      render();
+    }
+  }
+  // A cada ciclo: percebe o player abrindo/fechando, e o item virando "respondido/reagido" pelos
+  // controles do próprio player (com "Avançar sozinho", marca como feito e abre o próximo).
+  function checkPhonePlayer() {
+    if (app.playerBusy || app.viewerActive) return;
+    const open = !!(app.st && app.st.startConfirmed && app.view === 'main' && phonePlayerOpen());
+    if (open && !app.phonePlayer) {
+      const tap = app.lastTap && Date.now() - app.lastTap.at < 8000 ? app.lastTap : null;
+      const it = tap && app.msgToItem.get(tap.id);
+      // (abrir um item tocando nele não muda o item atual da fila: a barra age no item aberto)
+      if (it && queue().includes(it)) {
+        app.playerExpanded = false; // aberto pelo usuário: a barra começa recolhida
+        enterPlayer(it.id);
+        render();
+      }
+    } else if (!open && app.phonePlayer) {
+      app.phonePlayer = false;
+      render();
+      ensureHighlight();
+    }
+    if (!app.phonePlayer) return;
+    // mantém a pílula no lugar certo do cabeçalho do player (ele pode ter entrado deslizando)
+    const root = document.getElementById('iba-root');
+    if (root && root.firstElementChild) applyPos(root);
+    const it = app.items.get(app.playerItemId);
+    if (!it || !it.handled || app.playerHandled) return;
+    app.playerHandled = true;
+    if (!app.st.settings.autoAdvance) return render();
+    if (!isDone(it)) {
+      pushUndo(it.id);
+      app.st.manual[it.id] = 'd';
+    }
+    const q = queue();
+    const next = nextPendingAfter(q, q.indexOf(it));
+    if (next) playerGo(next);
+    else {
+      saveState();
+      setStatus('🎉 Não há mais pendentes depois deste.', null, 5000);
+      render();
+    }
+  }
+  // Mini-barra da fila no topo do player (e na página de um post da fila, ver checkPostPage).
+  function playerBar() {
+    const q = queue();
+    const onPost = app.view === 'post';
+    const it = actingItem(q);
+    const i = it ? q.indexOf(it) : -1;
+    const T = it && TYPES[it.type];
+    const who = it && it.author ? '@' + it.author.replace(/^@/, '') : '';
+    const busy = app.playerBusy || app.postBusy;
+    const toggle = () => {
+      app.playerExpanded = !app.playerExpanded;
+      render();
+    };
+    // recolhida (sempre, ao abrir o player): só uma pílula no cabeçalho, pra não cobrir o vídeo
+    if (!app.playerExpanded) {
+      app.statusEl = null;
+      return h('button', { class: 'iba-pill iba-ppill' + (it && isDone(it) ? ' done' : ''), title: 'Mostrar a barra da fila', onclick: toggle }, it && isDone(it) ? '✓' : '📥', `${i + 1}/${q.length}`);
+    }
+    const mid = it && isDone(it) ? doneButton(busy) : h('button', { class: 'iba-btn primary iba-done-next' + (it && it.handled ? ' pulse' : ''), disabled: busy || !it, onclick: actDone }, 'Feito ▶');
+    app.statusEl = h('div', { class: 'iba-status' });
+    const bar = h(
+      'div',
+      { class: 'iba-pbar' },
+      h(
+        'div',
+        { class: 'iba-pbar-info' },
+        T ? `${T.icon} ${i + 1} de ${q.length}` : '📥',
+        who ? h('span', { class: 'iba-pbar-who' }, who) : '',
+        testBadge(),
+        h('button', { class: 'iba-ib iba-pbar-min', title: onPost ? 'Recolher' : 'Recolher (pra ver o vídeo inteiro)', onclick: toggle }, '–')
+      ),
+      h(
+        'div',
+        { class: 'iba-pbar-row' },
+        h('button', { class: 'iba-btn', title: 'Item anterior', onclick: actPrev, disabled: busy || i <= 0 }, '◀'),
+        mid,
+        h('button', { class: 'iba-btn', title: 'Pula pro próximo pendente', onclick: actNext, disabled: busy || !it || !nextPendingAfter(q, i) }, 'Pular ▶'),
+        h('button', { class: 'iba-btn', title: 'Desfazer', onclick: actUndo, disabled: busy || !app.st.undo.length }, '↶')
+      ),
+      app.statusEl
+    );
+    paintStatus();
+    return bar;
+  }
+
+  /* ---------- celular: página do post (/p/…) ----------
+   * No celular, tocar num post da conversa troca de página (a conversa sai da tela). Se o post é um
+   * item da fila, a mesma mini-barra do player aparece ali (recolhida no cabeçalho). Feito, Pular,
+   * ◀ e ↶ salvam o estado e voltam pra conversa (history.back); na volta, resume() abre o item
+   * escolhido (reel no player, post na página dele) ou, pelo "‹" do Instagram, destaca o post. */
+  const postCodeFromPath = () => {
+    const m = location.pathname.match(/\/(?:p|reel|reels|tv)\/([^/?#]+)/);
+    return m ? m[1] : null;
+  };
+  // Chamado pelo tick fora da conversa. true = está na página de um post da fila (barra mostrada).
+  function checkPostPage() {
+    if (!isPhone()) return false;
+    const code = postCodeFromPath();
+    if (!code) return false;
+    // acabou de sair da conversa pra cá: descobre o item pelo código do post
+    if (app.pathId && app.st && app.st.startConfirmed) {
+      const it = queue().find((x) => x.code === code);
+      if (!it) return false;
+      // (o post aberto não vira o item atual da fila: a barra age nele)
+      app.postVisit = { pathId: app.pathId, itemId: it.id, target: null };
+      app.pathId = null;
+      app.threadFbid = null;
+      app.cancelLoad = true;
+      if (app.picking) stopPicking();
+      app.phonePlayer = false;
+      if (!app.playerBusy) app.playerExpanded = false; // aberto pela barra (Feito/Pular/◀): fica como estava
+      app.postBusy = false;
+      app.view = 'post';
+      render();
+      return true;
+    }
+    // voltou pra página do post (ex.: foi ao perfil de quem postou e voltou)
+    const pv = app.postVisit;
+    const it = pv && app.items.get(pv.itemId);
+    if (!it || it.code !== code) return false;
+    if (app.view !== 'post') {
+      app.view = 'post';
+      app.playerExpanded = false;
+      app.postBusy = false;
+      render();
+    } else {
+      const root = document.getElementById('iba-root');
+      if (root && root.firstElementChild) applyPos(root); // acompanha o cabeçalho da página
+    }
+    return true;
+  }
+  // Ação da mini-barra na página do post: o mesmo post fica; outro item = volta à conversa e abre ele.
+  async function postGo(item) {
+    const pv = app.postVisit;
+    if (!pv || app.postBusy) return;
+    if (!item || item.id === pv.itemId) {
+      refreshCurrent();
+      return;
+    }
+    pv.target = item.id;
+    app.st.currentId = item.id;
+    saveState();
+    app.postBusy = true;
+    render();
+    // o véu entra já (cópia desta página) e só sai com o item novo aberto (openFromConversation)
+    // ou destacado na conversa (resume): a conversa não aparece no meio do caminho
+    const opens = !item.unav && (PLAYER_TYPES.has(item.type) || !!item.code);
+    await showBusy(opens ? 'Abrindo…' : 'Voltando à conversa…', { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight });
+    const veil = app.busyEl;
+    setTimeout(() => app.busyEl === veil && hideBusy(), 12000); // não voltou à conversa: não fica preso
+    history.back();
+  }
+  // Abre um post da conversa na página dele (o link do post dentro da mensagem).
+  async function openPostPage(item) {
+    const el = await ensureRendered(item);
+    const link = el && item.code && [...el.querySelectorAll('a[href]')].find((a) => (a.getAttribute('href') || '').includes(`/${item.code}`));
+    if (!link) return false;
+    app.lastTap = { id: item.id, at: Date.now() };
+    link.click();
+    for (let i = 0; i < 40; i++) {
+      await sleep(100);
+      if (postCodeFromPath() === item.code) return true;
+    }
+    return false;
+  }
+  // De volta à conversa pela mini-barra do post: abre o item escolhido, por baixo do véu.
+  async function openFromConversation(item) {
+    app.playerBusy = true;
+    // o véu do postGo ainda está na tela: continua ele (outro showBusy copiaria a conversa)
+    if (app.busyEl && app.busyEl.isConnected) setBusyLabel('Abrindo…');
+    else await showBusy('Abrindo…', { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight });
+    let ok = false;
+    try {
+      ok = PLAYER_TYPES.has(item.type) ? await openPhonePlayer(item) : item.code ? await openPostPage(item) : false;
+      if (!ok) await jumpTo(item);
+    } finally {
+      app.playerBusy = false;
+      hideBusy();
+      render();
+    }
+    if (!ok && (PLAYER_TYPES.has(item.type) || item.code)) setStatus('O item não abriu; ele está destacado na conversa.', null, 4000);
+  }
+  // Cabeçalho da página do post ("‹ Post") e barra de navegação de baixo, pra posicionar a barra.
+  function postHeaderRect() {
+    for (const s of document.querySelectorAll('svg[aria-label="Voltar"], svg[aria-label="Back"]')) {
+      if (inSnap(s)) continue;
+      const r = s.getBoundingClientRect();
+      if (r.width && r.top >= 0 && r.top < 60) return r;
+    }
+    return null;
+  }
+  function bottomNavTop() {
+    let top = window.innerHeight;
+    for (const a of document.querySelectorAll('a[href="/direct/inbox/"], a[href="/explore/"], a[href="/reels/"]')) {
+      const r = a.getBoundingClientRect();
+      if (r.height && r.top > window.innerHeight * 0.75) top = Math.min(top, r.top);
+    }
+    return top;
+  }
   // Quando o visualizador abre (pelo script ou por clique do usuário), descobre qual item é.
   function onViewerOpened() {
     const m = location.pathname.match(SEL.viewerPath);
     const byCode = m && app.sorted.find((x) => x.code && x.code === m[1]);
     if (byCode) app.viewerItemId = byCode.id;
-    else if (!app.viewerItemId) app.viewerItemId = app.st && app.st.currentId;
-    if (app.st && app.viewerItemId && app.st.currentId !== app.viewerItemId) {
-      app.st.currentId = app.viewerItemId;
-      saveState();
-    }
+    else if (!app.viewerFlag || !app.viewerItemId) app.viewerItemId = app.st && app.st.currentId;
+    // (aberto por clique, o item não vira o atual da fila: o painel do visualizador age nele)
   }
 
   /* ---------- definição do início ---------- */
@@ -2438,8 +3226,10 @@
       return;
     }
     resetArmed = 0;
-    storage.del('state:' + app.pathId);
+    // guarda a hora do "zerar" (em vez de apagar o estado): assim ele também vale nos outros aparelhos
     app.st = normalizeState(null);
+    app.st.resetAt = Date.now();
+    saveState();
     app.view = 'setup';
     setStatus('Progresso zerado.', null, 3000);
     render();
@@ -2456,6 +3246,10 @@
   }
 
   function initThread(pathId, threadFbid) {
+    // voltando da página de um post desta conversa (celular): resume() decide onde parar
+    app.returnVisit = app.postVisit && app.postVisit.pathId === pathId ? app.postVisit : null;
+    app.postVisit = null;
+    app.postBusy = false;
     app.pathId = pathId;
     app.threadFbid = threadFbid;
     app.partnerName = '';
@@ -2469,7 +3263,9 @@
     for (const it of app.sorted) for (const m of it.mids) app.msgToItem.set(m, it);
     const saved = storage.get('state:' + pathId, null);
     app.st = saved ? normalizeState(saved) : null;
+    stSnap = app.st ? snapOf(app.st) : null;
     app.view = app.st && app.st.startConfirmed ? 'main' : 'pill';
+    scheduleSync(300); // traz o que foi feito nesta conversa em outro aparelho
     refreshFrom(readThread());
     log('Conversa', pathId, '→ thread', threadFbid, '·', app.sorted.length, 'itens indexados');
     render();
@@ -2507,16 +3303,35 @@
         saveState();
       }
     };
-    select(firstPending());
-    const cur = currentItem();
+    // de volta da página de um post (celular): pelo "‹" do Instagram, a conversa volta pra onde estava
+    // (o post), sem mudar o item atual; pela mini-barra, vai pro item escolhido nela
+    const rv = app.returnVisit;
+    app.returnVisit = null;
+    const picked = rv && rv.target && app.items.get(rv.target);
+    const fromPost = !!(picked && queue().includes(picked));
+    const backTo = rv && !rv.target ? app.items.get(rv.itemId) : null;
+    if (fromPost) select(picked);
+    else if (!backTo) select(firstPending());
+    const cur = backTo || currentItem();
     let target = cur ? cur.ts : app.st.startTs;
     if (!app.sorted.length) target = app.st.startTs;
     const t = readThread();
     if (t && t.hasMore && t.oldestTs > target) await loadHistory(target - 1, 'Retomando de onde você parou');
-    select(firstPending()); // o histórico carregado pode ter atualizado o que já foi respondido
+    if (!fromPost && !backTo) select(firstPending()); // o histórico carregado pode ter atualizado o que já foi respondido
     render();
+    if (backTo) {
+      await jumpTo(backTo, true, false);
+      return;
+    }
     const c2 = currentItem();
-    if (c2) jumpTo(c2);
+    if (!c2) return;
+    // Feito/Pular/◀ na página do post: abre o item escolhido (reel no player, post na página dele)
+    if (fromPost && rv.target && c2.id === rv.target && !c2.unav && isPhone()) openFromConversation(c2);
+    else if (app.busyEl) {
+      // véu do postGo (ex.: ↶ ou item que não abre fora da conversa): tira depois de chegar no item
+      await jumpTo(c2);
+      hideBusy();
+    } else jumpTo(c2);
   }
 
   let tickBusy = false;
@@ -2551,9 +3366,11 @@
         render(true);
         return;
       }
-      removeVideoControls();
+      ensureVideoControls(); // no celular, o feed de reels por cima da conversa (sem visualizador: nada)
       // URL de post/reel com a conversa ainda montada por baixo: o modal está abrindo/fechando, espera
       if (!pathId && app.pathId && SEL.viewerPath.test(location.pathname) && realOnes(SEL.message).length) return;
+      // celular: página de um post da fila (a conversa saiu da tela): mini-barra da fila
+      if (!pathId && checkPostPage()) return;
       if (!pathId) {
         if (app.view !== 'hidden') {
           app.view = 'hidden';
@@ -2593,6 +3410,7 @@
       }
       observeScroller();
       if (!app.loading) refreshFrom(readThread());
+      checkPhonePlayer();
       ensureHighlight();
       ensureHoverButtons();
       ensureReplyBar();
@@ -2747,6 +3565,13 @@
 .iba-opt{display:flex;align-items:flex-start;gap:8px;font-size:12.5px;margin:8px 0;cursor:pointer;color:#ddd}
 .iba-opt input{margin-top:2px;accent-color:#0095f6}
 .iba-opt small{color:#999;display:block}
+.iba-sync{margin:12px 0 4px;padding-top:10px;border-top:1px solid #333336}
+.iba-sync-t{font-size:12.5px;font-weight:700;color:#ddd;margin-bottom:4px}
+.iba-sync small{display:block;color:#999;font-size:11.5px;line-height:1.4;margin-bottom:4px;user-select:text}
+.iba-sync small a{color:#4cb5f9}
+.iba-sync .iba-sync-st{color:#c7c7c7}
+.iba-sync-in{flex:1;min-width:0;background:#121214;border:1px solid #3a3a3c;border-radius:8px;color:#f5f5f5;padding:6px 8px;font:12px/1.3 inherit;outline:none}
+.iba-sync-in:focus{border-color:#0095f6}
 .iba-status{font-size:12px;color:#bdbdbd;padding:0 14px 8px;min-height:6px}
 .iba-status .sb{height:3px;background:#333;border-radius:2px;margin-top:5px;overflow:hidden}
 .iba-status .sb i{display:block;height:100%;background:#0095f6}
@@ -2800,6 +3625,12 @@
 #iba-vctl .iba-vc-menu button{padding:8px 10px;border:0;border-radius:6px;background:none;color:#f5f5f5;font:600 13px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;text-align:left;cursor:pointer}
 #iba-vctl .iba-vc-menu button:hover{background:#363636}
 #iba-vctl .iba-vc-menu button.on{color:#4cb5f9}
+#iba-vctl.iba-vc-phone .iba-vc-shade{display:none}
+#iba-vctl.iba-vc-phone .iba-vc-bar{left:10px;right:10px;bottom:0;height:22px;gap:8px;font-size:11px}
+#iba-vctl.iba-vc-phone .iba-vc-track{height:22px}
+#iba-vctl.iba-vc-phone .iba-vc-rate{min-width:34px;padding:4px 7px;font-size:11px}
+#iba-vctl.iba-vc-phone .iba-vc-knob{transform:scale(1)}
+#iba-vctl.iba-vc-phone .iba-vc-menu{bottom:28px}
 /* barra "Respondendo a…" do Responder sem pular: medidas copiadas da barra nativa do Instagram */
 .iba-replybar{flex-shrink:0;align-self:stretch}
 .iba-replybar .iba-rb{display:flex;justify-content:space-between;align-items:stretch;margin-top:8px;padding:16px 16px 4px;background:rgb(12,16,20);border-top:var(--iba-hair,1px) solid #262626;color:#f5f5f5;font:400 15px/18px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
@@ -2861,6 +3692,41 @@
 @keyframes iba-flash{0%{box-shadow:0 0 0 0 rgba(255,214,10,.85)}100%{box-shadow:0 0 0 22px rgba(255,214,10,0)}}
 body.iba-picking ${SEL.message}{cursor:crosshair!important}
 body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outline-offset:2px;border-radius:16px}
+/* celular: painel em barra, na largura toda, colado na caixa de mensagem; mais compacto e sem atalhos */
+#iba-root.iba-phone > .iba-panel{width:100%;max-height:min(62vh,520px);border-radius:16px 16px 0 0;border-bottom:0;box-shadow:0 -8px 24px rgba(0,0,0,.45)}
+#iba-root.iba-phone .iba-head{cursor:default;padding:6px 6px 6px 12px}
+#iba-root.iba-phone .iba-ib{padding:8px 10px;font-size:16px}
+#iba-root.iba-phone .iba-body{padding:8px 12px 2px}
+#iba-root.iba-phone .iba-prog{margin-bottom:4px}
+#iba-root.iba-phone .iba-bar{margin-bottom:8px}
+#iba-root.iba-phone .iba-card{padding:7px 10px;margin-bottom:8px}
+#iba-root.iba-phone .iba-type{font-size:14px}
+#iba-root.iba-phone .iba-att{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+#iba-root.iba-phone .iba-btn{min-height:40px}
+#iba-root.iba-phone .iba-btn.sm{min-height:34px}
+#iba-root.iba-phone .iba-keys{display:none}
+#iba-root.iba-phone:not(.iba-more) .iba-sec{display:none}
+#iba-root.iba-phone .iba-prog{font-size:11.5px}
+#iba-root.iba-phone .iba-prog b{font-size:13px}
+#iba-root.iba-phone .iba-bar{height:4px}
+#iba-root.iba-phone.iba-typing > .iba-panel{display:none}
+#iba-root.iba-phone .iba-pill small{display:none}
+#iba-root.iba-phone .iba-pill{padding:7px 11px;gap:6px}
+#iba-root.iba-phone .iba-pill .iba-test{display:none}
+/* celular: mini-barra da fila por cima do player de reels */
+.iba-pbar{display:flex;flex-direction:column;gap:6px;padding:8px;border-radius:14px;background:rgba(28,28,30,.86);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);border:1px solid rgba(255,255,255,.08);box-shadow:0 6px 20px rgba(0,0,0,.4)}
+.iba-pbar-info{display:flex;align-items:center;gap:6px;font-size:12px;font-weight:700;color:#f5f5f5;white-space:nowrap;overflow:hidden}
+.iba-pbar-who{font-weight:500;color:#c7c7c7;overflow:hidden;text-overflow:ellipsis}
+.iba-pbar-info .iba-test{margin-left:auto}
+.iba-pbar-info .iba-pbar-min{margin:-6px -4px -6px auto;padding:4px 10px;font-size:18px;line-height:1}
+.iba-pbar-info .iba-test + .iba-pbar-min{margin-left:2px}
+.iba-ppill{padding:6px 11px;gap:5px;font-size:12px;background:rgba(28,28,30,.8);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}
+.iba-ppill.done{color:#7ee05a}
+.iba-pbar-row{display:flex;gap:6px}
+.iba-pbar-row .iba-btn{min-height:38px;flex:0 0 auto;padding:0 12px}
+.iba-pbar-row .iba-btn.primary,.iba-pbar-row .done-btn{flex:1}
+.iba-pbar .iba-status{padding:0 2px}
+.iba-pbar .iba-status:empty{display:none}
 `;
 
   function ensureRoot() {
@@ -2879,7 +3745,155 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     return root;
   }
 
+  // Celular (tela estreita): o painel vira uma barra presa embaixo, na largura toda, logo acima da
+  // caixa de mensagem; some enquanto você digita (o teclado já ocupa metade da tela).
+  const isPhone = () => window.matchMedia('(max-width: 600px)').matches;
+  const isTouch = () => window.matchMedia('(hover: none)').matches;
+  const typingIn = (e) => {
+    const t = e.target;
+    return !!(t && t.closest && t.closest(SEL.composer) && outsideDialog(t) && !t.closest('#iba-root'));
+  };
+  document.addEventListener('focusin', (e) => typingIn(e) && document.getElementById('iba-root')?.classList.add('iba-typing'), true);
+  document.addEventListener('focusout', (e) => typingIn(e) && document.getElementById('iba-root')?.classList.remove('iba-typing'), true);
+  // Pílula que mudou de lugar (ex.: da barra da conversa pro cabeçalho do player e de volta):
+  // a cópia antiga esmaece onde estava e a nova aparece esmaecendo no lugar novo.
+  function crossfadePill(root, oldEl, oldRect, pill) {
+    if (!oldRect || !oldRect.width || reduceMotion() || typeof pill.animate !== 'function') return;
+    // ajuste de posição no meio de um fade (o cabeçalho do player ainda assentando): só acompanha
+    if (pill.getAnimations().some((a) => a.id === 'iba-fade' && a.playState === 'running')) return;
+    const nr = pill.getBoundingClientRect();
+    if (Math.abs(oldRect.left - nr.left) + Math.abs(oldRect.top - nr.top) <= 2) return;
+    const ghost = oldEl === pill ? pill.cloneNode(true) : oldEl;
+    ghost.classList.add('iba-ghost');
+    ghost.style.cssText += `;position:fixed;left:${oldRect.left}px;top:${oldRect.top}px;width:${oldRect.width}px;height:${oldRect.height}px;margin:0;pointer-events:none`;
+    root.appendChild(ghost);
+    ghost
+      .animate([{ opacity: 1 }, { opacity: 0, transform: 'scale(.98)' }], { duration: 150, easing: 'ease-in', fill: 'forwards' })
+      .finished.catch(() => {})
+      .then(() => ghost.remove());
+    // mesmo esmaecer da troca de painel (ver render): só opacidade, sem subir
+    pill.animate([{ opacity: 0 }, { opacity: 1 }], { id: 'iba-fade', duration: 200, easing: 'ease-out' });
+  }
+  // Esconde a pílula enquanto o lugar novo dela ainda não existe (animado = esmaece como no crossfade).
+  function hidePill(pill, animated) {
+    pill.style.pointerEvents = 'none';
+    pill.dataset.ibaHidden = '1';
+    if (pill.getAnimations().some((a) => a.id === 'iba-out')) return;
+    if (!animated || reduceMotion() || typeof pill.animate !== 'function') {
+      pill.style.opacity = '0';
+      return;
+    }
+    pill.animate([{ opacity: 1 }, { opacity: 0, transform: 'scale(.98)' }], { id: 'iba-out', duration: 150, easing: 'ease-in', fill: 'forwards' });
+  }
+  // Mostra a pílula escondida (hidePill) já no lugar novo, aparecendo como no crossfade.
+  function revealPill(root, pill, left, right, top) {
+    root.style.left = left;
+    root.style.right = right;
+    root.style.top = top;
+    if (!pill) return;
+    pill.getAnimations().forEach((a) => a.cancel());
+    pill.style.opacity = '';
+    pill.style.pointerEvents = '';
+    delete pill.dataset.ibaHidden;
+    fadeInPill(pill);
+  }
+  function fadeInPill(pill) {
+    if (reduceMotion() || typeof pill.animate !== 'function') return;
+    pill.animate([{ opacity: 0 }, { opacity: 1 }], { id: 'iba-fade', duration: 200, easing: 'ease-out' });
+  }
+  // Muda a pílula de lugar com fade (ver crossfadePill).
+  function placePill(root, left, right, top) {
+    const s = root.style;
+    if (s.left === left && s.right === right && s.top === top) return;
+    const pill = root.querySelector(':scope > .iba-pill:not(.iba-ghost)');
+    const before = pill && pill.getBoundingClientRect();
+    s.left = left;
+    s.right = right;
+    s.top = top;
+    if (pill) crossfadePill(root, pill, before, pill);
+  }
   function applyPos(root) {
+    root.classList.toggle('iba-phone', isPhone());
+    root.classList.toggle('iba-more', !!app.prefs.phoneMore);
+    if (app.view === 'post') {
+      root.dataset.spot = '';
+      if (!app.playerExpanded) {
+        // recolhida: pílula no cabeçalho da página ("‹ Post"), à direita
+        const hb = postHeaderRect();
+        const pill = root.querySelector(':scope > .iba-pill:not(.iba-ghost)');
+        const ph = pill ? pill.offsetHeight || 30 : 30;
+        root.style.left = root.style.bottom = 'auto';
+        root.style.right = '12px';
+        root.style.top = `${Math.max(4, Math.round((hb ? hb.top + hb.height / 2 : 22) - ph / 2))}px`;
+      } else {
+        // aberta: embaixo, logo acima da barra de navegação do Instagram (não cobre quem postou)
+        root.style.left = root.style.right = '8px';
+        root.style.top = 'auto';
+        root.style.bottom = `${Math.max(8, Math.round(window.innerHeight - bottomNavTop() + 8))}px`;
+      }
+      return;
+    }
+    if (app.phonePlayer && app.view === 'main') {
+      root.style.bottom = 'auto';
+      // recolhida: pílula no cabeçalho do player, entre o nome da pessoa e o botão de som
+      const pill = root.querySelector(':scope > .iba-pill:not(.iba-ghost)');
+      const spot = root.dataset.spot;
+      if (spot === 'closing') {
+        // tocou no × (startPillClose): escondida até o player fechar; se ele não fechar, volta
+        if (Date.now() - Number(root.dataset.pendingAt || 0) < 1500) {
+          if (pill) hidePill(pill, false);
+          return;
+        }
+        root.dataset.spot = 'player';
+        revealPill(root, pill, root.style.left, root.style.right, root.style.top);
+        return;
+      }
+      const mute = !app.playerExpanded && settledMuteRect();
+      if (mute) {
+        const ph = pill ? pill.offsetHeight || 30 : 30;
+        const right = `${Math.round(document.documentElement.clientWidth - mute.left + 6)}px`;
+        const top = `${Math.round(mute.top + mute.height / 2 - ph / 2)}px`;
+        if (spot === 'pending') revealPill(root, pill, 'auto', right, top);
+        else placePill(root, 'auto', right, top);
+        root.dataset.spot = 'player';
+        return;
+      }
+      if (!app.playerExpanded) {
+        if (spot === 'player') return; // botão de som em movimento ou sumido por um instante: fica onde está
+        // o player abriu mas o cabeçalho dele ainda está entrando: a pílula some já, junto com a
+        // abertura do player, e reaparece no lugar novo quando o botão de som surgir
+        if (spot === 'slot') {
+          if (!pill) return; // redesenho em andamento: decide quando a pílula nova existir
+          root.dataset.spot = 'pending';
+          root.dataset.pendingAt = String(Date.now());
+          hidePill(pill, true);
+          return;
+        }
+        if (spot === 'pending') {
+          if (Date.now() - Number(root.dataset.pendingAt || 0) < 1500) {
+            if (pill) hidePill(pill, false);
+            return;
+          }
+          // o botão de som não apareceu: reaparece na posição reserva, logo abaixo do cabeçalho
+          revealPill(root, pill, 'auto', '8px', '60px');
+          root.dataset.spot = '';
+          return;
+        }
+      }
+      // aberta: mini-barra logo abaixo do cabeçalho do player
+      root.style.left = app.playerExpanded ? '8px' : 'auto';
+      root.style.right = '8px';
+      root.style.top = '60px';
+      root.dataset.spot = '';
+      return;
+    }
+    root.dataset.spot = '';
+    if (isPhone() && !isPillView() && !app.viewerActive) {
+      root.style.left = root.style.right = '0';
+      root.style.top = 'auto';
+      root.style.bottom = Math.max(0, Math.round(window.innerHeight - bottomLimit())) + 'px';
+      return;
+    }
     if (app.viewerActive) {
       // no visualizador: coluna da direita, fora do modal do Instagram
       root.style.left = root.style.bottom = 'auto';
@@ -2893,11 +3907,11 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     const slot = isPill ? headerSlot() : null;
     if (slot) {
       const pill = root.querySelector(':scope > .iba-pill');
-      const ph = pill ? pill.getBoundingClientRect().height : 39;
-      root.style.left = root.style.bottom = 'auto';
+      const ph = pill ? pill.offsetHeight || 39 : 39;
+      root.style.bottom = 'auto';
       // right conta a partir da área visível, sem a barra de rolagem da página (clientWidth)
-      root.style.right = Math.max(8, Math.round(document.documentElement.clientWidth - slot.left + 12)) + 'px';
-      root.style.top = Math.max(4, Math.round(slot.cy - ph / 2)) + 'px';
+      placePill(root, 'auto', Math.max(8, Math.round(document.documentElement.clientWidth - slot.left + (isPhone() ? 4 : 12))) + 'px', Math.max(4, Math.round(slot.cy - ph / 2)) + 'px');
+      root.dataset.spot = 'slot';
       return;
     }
     // posição arrastada: presa pela borda de cima (cresce pra baixo) ou de baixo (cresce pra cima),
@@ -2936,6 +3950,9 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
   // caixa crescendo ou a barra "Respondendo a…"). Sem caixa na tela, o rodapé da janela.
   function bottomLimit() {
     if (app.viewerActive) return window.innerHeight;
+    // a barra "Respondendo a…" do Responder sem pular fica acima da caixa: o painel não a cobre
+    const rb = document.getElementById('iba-replybar');
+    if (rb && rb.isConnected && rb.getBoundingClientRect().height) return rb.getBoundingClientRect().top;
     const box = composerBox();
     if (!box) return window.innerHeight;
     let n = box;
@@ -2955,7 +3972,7 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
   }
   function makeDraggable(handle, root) {
     handle.addEventListener('mousedown', (e) => {
-      if (e.button !== 0 || e.target.closest('button')) return;
+      if (e.button !== 0 || e.target.closest('button') || isPhone()) return; // no celular o painel é fixo
       e.preventDefault();
       const r = root.getBoundingClientRect();
       const dx = e.clientX - r.left;
@@ -3155,6 +4172,22 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
       collapse
         ? h('button', { class: 'iba-ib' + (app.prefs.list ? ' on' : ''), title: app.prefs.list ? 'Voltar ao item (L)' : 'Ver todos os itens em lista (L)', onclick: toggleList }, '☰')
         : '',
+      // no celular, Filtros e Opções ficam atrás deste botão (o painel em barra precisa ser baixo)
+      collapse && isPhone()
+        ? h(
+            'button',
+            {
+              class: 'iba-ib' + (app.prefs.phoneMore ? ' on' : ''),
+              title: 'Filtros e opções',
+              onclick: () => {
+                app.prefs.phoneMore = !app.prefs.phoneMore;
+                savePrefs();
+                render();
+              },
+            },
+            '⚙'
+          )
+        : '',
       collapse ? h('button', { class: 'iba-ib', title: 'Recolher (H)', onclick: toggleCollapse }, '–') : '',
       close ? h('button', { class: 'iba-ib', title: 'Fechar', onclick: close }, '✕') : ''
     );
@@ -3335,7 +4368,9 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
             'div',
             { class: 'iba-row' },
             h('button', { class: 'iba-btn sm', title: 'Desfaz a última marcação (U)', onclick: actUndo, disabled: !app.st.undo.length }, '↶ Desfazer'),
-            h('button', { class: 'iba-btn sm', title: 'Volta a mostrar o item atual (C)', onclick: actCenter, disabled: !cur }, '◎ Ir ao item')
+            h('button', { class: 'iba-btn sm', title: 'Volta a mostrar o item atual (C)', onclick: actCenter, disabled: !cur }, '◎ Ir ao item'),
+            // no celular não há hover nem tecla R: o Responder sem pular fica aqui
+            isPhone() ? h('button', { class: 'iba-btn sm', title: 'Responder sem pular', onclick: actReply, disabled: !cur }, '↩ Responder') : ''
           )
         );
       const firstPending = q.find((x) => !isDone(x));
@@ -3416,6 +4451,7 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
             )
           )
         );
+        box.append(syncSection());
         box.append(
           h(
             'div',
@@ -3615,10 +4651,18 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
           .finished.catch(() => {})
           .then(() => prev.remove());
       }
-      panel.animate([{ opacity: 0, transform: 'translateY(6px) scale(.985)' }, { opacity: 1, transform: 'none' }], { duration: 200, easing: 'ease-out' });
+      panel.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 200, easing: 'ease-out' });
       return;
     }
-    if (kind === 'pill') return;
+    if (kind === 'pill') {
+      // pílula que muda de lugar (ex.: da conversa pro cabeçalho do player e de volta): fade
+      // a antiga já tinha sumido (× do player, ou à espera do cabeçalho dele): a nova só aparece,
+      // a não ser que ela também esteja à espera (applyPos a escondeu)
+      if (prev && prev.dataset.ibaHidden) {
+        if (!panel.dataset.ibaHidden) fadeInPill(panel);
+      } else if (prev) crossfadePill(root, prev, prevRect, panel);
+      return;
+    }
     const newH = panel.getBoundingClientRect().height;
     if (!prevH || Math.abs(newH - prevH) < 3) return;
     panel.style.overflow = 'hidden';
@@ -3645,11 +4689,17 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     app.statusEl = null;
     app.listEl = null;
     applyPos(root);
-    if (app.view === 'hidden' || !app.pathId) {
+    if (app.view === 'hidden' || (!app.pathId && app.view !== 'post')) {
       root.style.display = 'none';
       return;
     }
     root.style.display = '';
+    if (app.view === 'post') {
+      // celular, página de um post da fila: a mesma mini-barra do player
+      root.append(playerBar());
+      applyPos(root);
+      return;
+    }
 
     if (app.view === 'pill') {
       // a animação de destaque só aparece até o primeiro clique (pra quem acabou de instalar)
@@ -3672,6 +4722,12 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
         app.viewerInput.focus();
         app.viewerInput.setSelectionRange(app.viewerInput.value.length, app.viewerInput.value.length);
       }
+      return;
+    }
+    // celular, com o player de reels aberto: mini-barra da fila no topo (mesmo com o painel recolhido)
+    if (app.view === 'main' && app.phonePlayer && app.st) {
+      root.append(playerBar());
+      applyPos(root);
       return;
     }
     if (app.view === 'main' && app.prefs.collapsed) {
