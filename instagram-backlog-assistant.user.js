@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram DM Backlog Assistant
 // @namespace    ig-backlog-assistant
-// @version      2.4.5
+// @version      2.4.6
 // @description  Fila dos compartilhamentos recebidos numa DM, do mais antigo pro mais novo, com pulo instantâneo, destaque, progresso salvo e resposta rápida pelo visualizador. Só age no Instagram quando você aciona um botão ou atalho do painel.
 // @homepageURL  https://github.com/calmoon/instagram-backlog-assistant
 // @supportURL   https://github.com/calmoon/instagram-backlog-assistant/issues
@@ -656,7 +656,8 @@
       }
     },
   };
-  const sync = { token: '', gistId: '', user: '', running: null, again: false, timer: 0, lastAt: 0, error: '', statusEl: null };
+  // decided: lado escolhido no aviso de conflito, por conversa · deferred: "decidir depois" (até recarregar)
+  const sync = { token: '', gistId: '', user: '', running: null, again: false, timer: 0, lastAt: 0, error: '', statusEl: null, decided: {}, deferred: {} };
   (async () => {
     sync.token = (await gmApi.get('syncToken', '')) || '';
     sync.gistId = (await gmApi.get('syncGist', '')) || '';
@@ -701,7 +702,14 @@
     const out = {};
     const resetAt = Math.max(L.resetAt || 0, R.resetAt || 0);
     const newer = (ka, has) => ((R[ka] || 0) > (L[ka] || 0) ? R : (L[ka] || 0) > (R[ka] || 0) ? L : has(L) ? L : R);
-    const S = newer('startAt', (x) => x.startConfirmed);
+    // um início confirmado vence um não confirmado (ex.: aparelho novo, ainda na tela de configurar), a não
+    // ser que o lado sem início tenha zerado a fila depois que o outro confirmou o dele
+    let S;
+    if (!!L.startConfirmed !== !!R.startConfirmed) {
+      const conf = L.startConfirmed ? L : R;
+      const unc = conf === L ? R : L;
+      S = (unc.resetAt || 0) > (conf.startAt || 0) ? unc : conf;
+    } else S = newer('startAt', (x) => x.startConfirmed);
     if (S.startTs != null) out.startTs = S.startTs;
     if (S.startConfirmed) out.startConfirmed = true;
     if (L.startAt || R.startAt) out.startAt = Math.max(L.startAt || 0, R.startAt || 0);
@@ -802,6 +810,67 @@
     }
     return ids;
   };
+  // Início confirmado de um estado ('' = sem fila) e a "base": o início combinado com a nuvem na última
+  // sincronização desta conversa (fica só no aparelho). Comparando os dois lados com a base, dá pra saber
+  // qual deles mudou.
+  const startKey = (x) => (x && x.startConfirmed && x.startTs != null ? String(x.startTs) : '');
+  const localStateOf = (id) => (id === app.pathId && app.st ? app.st : storage.get('state:' + id, null));
+  const baseOf = (id) => {
+    const st = localStateOf(id);
+    return st ? st.syncBase : undefined;
+  };
+  function setBase(id, M) {
+    const st = localStateOf(id);
+    if (!st || st.syncBase === startKey(M)) return;
+    st.syncBase = startKey(M);
+    storage.set('state:' + id, st);
+  }
+  // Os dois aparelhos mudaram o início da fila desta conversa: pergunta qual progresso manter.
+  function showSyncConflict(c) {
+    if (document.getElementById('iba-confirm')) return;
+    const name = c.id === app.pathId ? openThreadTitle() || 'esta conversa' : 'outra conversa';
+    const when = (x) => Math.max(x.startAt || 0, x.settingsAt || 0, ...Object.values(x.manualAt || {}));
+    const fmtWhen = (t) => (t ? new Date(t).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—');
+    const side = (title, x) =>
+      h(
+        'div',
+        { class: 'iba-sync-side' },
+        h('b', null, title),
+        h('div', null, `Início: ${x.startTs ? fmtDay.format(x.startTs) : '—'}`),
+        h('div', null, `${plural(Object.values(x.manual || {}).filter((v) => v === 'd').length, 'item marcado', 'itens marcados')} como feito`),
+        h('div', null, `Última mudança: ${fmtWhen(when(x))}`)
+      );
+    const close = () => ov.remove();
+    const pick = (choice) => {
+      close();
+      sync.decided[c.id] = choice;
+      runSync();
+    };
+    const ov = h(
+      'div',
+      { id: 'iba-confirm' },
+      h(
+        'div',
+        { class: 'iba-confirm-box', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Progresso diferente' },
+        h('div', { class: 'iba-h' }, 'Qual progresso manter?'),
+        h('p', { class: 'iba-p' }, 'A fila de ', h('b', null, name), ' está diferente neste aparelho e na nuvem. O lado escolhido substitui o outro por inteiro.'),
+        h('div', { class: 'iba-sync-sides' }, side('Na nuvem', c.R), side('Neste aparelho', c.L)),
+        h(
+          'div',
+          { class: 'iba-row' },
+          h('button', { class: 'iba-btn primary', onclick: () => pick('cloud') }, 'Usar o da nuvem'),
+          h('button', { class: 'iba-btn', onclick: () => pick('local') }, 'Usar o deste aparelho')
+        ),
+        h(
+          'div',
+          { class: 'iba-row' },
+          h('button', { class: 'iba-btn sm', title: 'Não sincroniza esta conversa até recarregar a página', onclick: () => ((sync.deferred[c.id] = true), close()) }, 'Decidir depois')
+        )
+      )
+    );
+    for (const type of ['mousedown', 'mouseup', 'pointerdown', 'pointerup', 'click']) ov.addEventListener(type, (e) => e.stopPropagation());
+    document.body.appendChild(ov);
+  }
   // Grava no aparelho o resultado da junção. Na conversa aberta, atualiza a tela (e, se a fila
   // chegou agora de outro aparelho, já abre o painel nela).
   function applyMerged(id, M) {
@@ -838,13 +907,37 @@
         const threads = (remote && remote.threads) || {};
         const out = { v: 1, threads: {} };
         let remoteChanged = !remote;
+        const conflicts = [];
         for (const id of new Set([...localThreadIds(), ...Object.keys(threads)])) {
-          const L = syncPart(id === app.pathId && app.st ? app.st : storage.get('state:' + id, null));
-          const R = threads[id] || {};
-          const M = mergeThread(L, R);
+          let L = syncPart(id === app.pathId && app.st ? app.st : storage.get('state:' + id, null));
+          let R = threads[id] || {};
+          let M;
+          const choice = sync.decided[id];
+          const lk = startKey(L);
+          const rk = startKey(R);
+          if (choice) {
+            // o usuário escolheu um dos lados: vale ele inteiro (como a nuvem de saves de jogo)
+            delete sync.decided[id];
+            M = choice === 'cloud' ? Object.assign({ manual: {}, manualAt: {} }, R) : Object.assign({}, L, { startAt: Date.now() });
+          } else {
+            if (lk && rk && lk !== rk) {
+              // inícios diferentes: se só um lado mudou desde a última sincronização, vale ele; se os dois
+              // mudaram (ou este aparelho nunca sincronizou esta conversa), pergunta qual manter
+              const base = baseOf(id);
+              if (base === lk) L = Object.assign({}, L, { startAt: 0 });
+              else if (base === rk) R = Object.assign({}, R, { startAt: 0 });
+              else {
+                if (!sync.deferred[id]) conflicts.push({ id, L, R });
+                out.threads[id] = threads[id];
+                continue;
+              }
+            }
+            M = mergeThread(L, R);
+          }
           out.threads[id] = M;
-          if (canon(M) !== canon(R)) remoteChanged = true;
+          if (canon(M) !== canon(threads[id] || {})) remoteChanged = true;
           if (canon(M) !== canon(L)) applyMerged(id, M);
+          setBase(id, M);
         }
         if (remoteChanged) {
           out.updated = Date.now();
@@ -852,6 +945,7 @@
         }
         sync.lastAt = Date.now();
         sync.error = '';
+        if (conflicts.length) showSyncConflict(conflicts[0]);
       } catch (e) {
         sync.error = e.message || String(e);
         log('Sincronização falhou:', sync.error);
@@ -4124,6 +4218,9 @@
 #iba-confirm .iba-confirm-box{width:360px;background:#1c1c1e;border:1px solid #3a3a3c;border-radius:16px;box-shadow:0 16px 48px rgba(0,0,0,.6);padding:18px 18px 12px}
 #iba-confirm .iba-p b{color:#f5f5f5;font-weight:600}
 #iba-confirm .iba-row{margin-top:14px}
+#iba-confirm .iba-sync-sides{display:flex;gap:8px;margin-top:12px}
+#iba-confirm .iba-sync-side{flex:1;background:#2a2a2d;border-radius:10px;padding:8px 10px;font-size:12px;line-height:1.5;color:#c7c7c7}
+#iba-confirm .iba-sync-side b{display:block;color:#f5f5f5;font-size:13px;margin-bottom:2px}
 #iba-busy{position:fixed;inset:0;z-index:2147482990;cursor:progress}
 #iba-busy.dark{background:rgba(6,6,8,.95);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px)}
 #iba-snap{position:fixed;inset:0;overflow:hidden;pointer-events:none}
@@ -4971,6 +5068,9 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
         h('button', { class: 'iba-btn sm', disabled: busy, title: 'Acha o último item em que você reagiu ou respondeu', onclick: previewSuggestion }, '✨ Sugerir')
       )
     );
+    // já usa em outro aparelho? conectando aqui, a fila desta conversa vem da nuvem (sem configurar de novo)
+    if (!sync.token) body.append(h('p', { class: 'iba-p', style: 'margin-top:12px' }, 'Já usa o Backlog em outro aparelho? Conecte a sincronização antes: a fila desta conversa vem de lá.'));
+    body.append(syncSection());
     return body;
   }
 
