@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram DM Backlog Assistant
 // @namespace    ig-backlog-assistant
-// @version      2.4.8
+// @version      2.4.9
 // @description  Fila dos compartilhamentos recebidos numa DM, do mais antigo pro mais novo, com pulo instantâneo, destaque, progresso salvo e resposta rápida pelo visualizador. Só age no Instagram quando você aciona um botão ou atalho do painel.
 // @homepageURL  https://github.com/calmoon/instagram-backlog-assistant
 // @supportURL   https://github.com/calmoon/instagram-backlog-assistant/issues
@@ -1153,6 +1153,7 @@
         await sleep(CONFIG.HISTORY_STEP_MS);
       }
     })();
+    paintStatus(); // o primeiro passo roda antes de app.loading existir: sem isto, faltariam o indicador e o "cancelar"
     try {
       await app.loading;
     } finally {
@@ -4203,6 +4204,7 @@
 .iba-sync-in{flex:1;min-width:0;background:#121214;border:1px solid #3a3a3c;border-radius:8px;color:#f5f5f5;padding:6px 8px;font:12px/1.3 inherit;outline:none}
 .iba-sync-in:focus{border-color:#0095f6}
 .iba-status{font-size:12px;color:#bdbdbd;padding:0 14px 8px;min-height:6px}
+.iba-status .iba-mini-spin{width:11px;height:11px;margin-right:6px;vertical-align:-1px}
 .iba-status .sb{height:3px;background:#333;border-radius:2px;margin-top:5px;overflow:hidden}
 .iba-status .sb i{display:block;height:100%;background:#0095f6}
 .iba-status a{color:#4cb5f9;cursor:pointer;margin-left:6px}
@@ -4653,6 +4655,8 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     if (!el) return;
     el.textContent = '';
     if (!app.statusText) return;
+    // na leitura da fila, o indicador já aparece no topo do painel ("Lendo a fila…")
+    if (app.loading && !queuePartial()) el.append(miniSpin());
     el.append(app.statusText);
     if (app.loading) el.append(h('a', { onclick: () => (app.cancelLoad = true) }, 'cancelar'));
     if (app.statusPct != null) el.append(h('div', { class: 'sb' }, h('i', { style: `width:${Math.round(app.statusPct * 100)}%` })));
