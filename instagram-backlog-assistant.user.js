@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram DM Backlog Assistant
 // @namespace    ig-backlog-assistant
-// @version      2.4.6
+// @version      2.4.7
 // @description  Fila dos compartilhamentos recebidos numa DM, do mais antigo pro mais novo, com pulo instantâneo, destaque, progresso salvo e resposta rápida pelo visualizador. Só age no Instagram quando você aciona um botão ou atalho do painel.
 // @homepageURL  https://github.com/calmoon/instagram-backlog-assistant
 // @supportURL   https://github.com/calmoon/instagram-backlog-assistant/issues
@@ -828,7 +828,18 @@
   // Os dois aparelhos mudaram o início da fila desta conversa: pergunta qual progresso manter.
   function showSyncConflict(c) {
     if (document.getElementById('iba-confirm')) return;
-    const name = c.id === app.pathId ? openThreadTitle() || 'esta conversa' : 'outra conversa';
+    const name = openThreadTitle() || 'esta conversa';
+    // mesma conta do painel (inclui respondidos/reagidos); se a fila ainda não foi toda lida neste
+    // aparelho, só dá pra contar o que foi marcado à mão
+    const progress = (x) => {
+      const manual = x.manual || {};
+      const cover = coverOf();
+      if (!cover || cover.from > x.startTs) return `${plural(Object.values(manual).filter((v) => v === 'd').length, 'item marcado', 'itens marcados')} à mão`;
+      const s = normalizeState({ settings: x.settings }).settings;
+      const items = app.sorted.filter((it) => it.ts >= x.startTs && s.types[it.type] && !(s.hideExpired && it.type === 'story' && it.unav));
+      const done = items.filter((it) => manual[it.id] === 'd' || (manual[it.id] !== 'p' && s.autoDone && it.handled)).length;
+      return `${done} de ${items.length} feitos`;
+    };
     const when = (x) => Math.max(x.startAt || 0, x.settingsAt || 0, ...Object.values(x.manualAt || {}));
     const fmtWhen = (t) => (t ? new Date(t).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—');
     const side = (title, x) =>
@@ -837,7 +848,7 @@
         { class: 'iba-sync-side' },
         h('b', null, title),
         h('div', null, `Início: ${x.startTs ? fmtDay.format(x.startTs) : '—'}`),
-        h('div', null, `${plural(Object.values(x.manual || {}).filter((v) => v === 'd').length, 'item marcado', 'itens marcados')} como feito`),
+        h('div', null, progress(x)),
         h('div', null, `Última mudança: ${fmtWhen(when(x))}`)
       );
     const close = () => ov.remove();
@@ -880,6 +891,7 @@
     }
     const was = app.st;
     const wasConfirmed = !!(was && was.startConfirmed);
+    const wasStart = startKey(was);
     app.st = normalizeState(Object.assign(was || {}, M));
     if (!M.resetAt) delete app.st.resetAt;
     storage.set('state:' + id, app.st);
@@ -893,6 +905,8 @@
     if (wasConfirmed && !app.st.startConfirmed) app.view = 'pill';
     render();
     ensureHighlight();
+    // o início da fila mudou em outro aparelho: lê o que faltar e vai pro primeiro pendente dela
+    if (app.view === 'main' && startKey(app.st) !== wasStart) resume();
   }
   async function runSync() {
     if (!sync.token || !gmApi.xhr) return;
@@ -945,7 +959,9 @@
         }
         sync.lastAt = Date.now();
         sync.error = '';
-        if (conflicts.length) showSyncConflict(conflicts[0]);
+        // só pergunta sobre a conversa aberta; as outras ficam como estão até serem abertas
+        const conflict = conflicts.find((c) => c.id === app.pathId);
+        if (conflict) showSyncConflict(conflict);
       } catch (e) {
         sync.error = e.message || String(e);
         log('Sincronização falhou:', sync.error);
@@ -3778,7 +3794,26 @@
     if (!t || !t.nodes.length) return false;
     const changed = mergeIndex(buildItems(t), t);
     if (changed) saveItems();
+    noteCover(t);
     return changed;
+  }
+  // Trecho da conversa já lido neste aparelho, sem buracos: {from, to}. A sincronização traz só o
+  // progresso; a lista de itens vem das mensagens carregadas aqui. Num aparelho novo (ou depois de muitas
+  // mensagens novas) só as recentes estão lidas, e o primeiro pendente delas não é o da fila.
+  const coverOf = () => storage.get('cover:' + app.pathId, null);
+  function noteCover(t) {
+    if (!app.pathId) return;
+    const from = t.hasMore ? t.oldestTs : 0;
+    const to = +t.nodes[t.nodes.length - 1].timestamp_ms;
+    const c = coverOf();
+    if (c && from > c.to) return; // buraco entre o que já foi lido e o que está carregado
+    const next = c ? { from: Math.min(c.from, from), to: Math.max(c.to, to) } : { from, to };
+    if (!c || c.from !== next.from || c.to !== next.to) storage.set('cover:' + app.pathId, next);
+  }
+  // Até onde falta carregar pra fila estar completa: o início dela ou, se já foi lida, o fim do trecho lido.
+  function coverTarget() {
+    const c = coverOf();
+    return c && c.from <= app.st.startTs ? c.to : app.st.startTs;
   }
 
   function initThread(pathId, threadFbid) {
@@ -3846,10 +3881,23 @@
     const picked = rv && rv.target && app.items.get(rv.target);
     const fromPost = !!(picked && queue().includes(picked));
     const backTo = rv && !rv.target ? app.items.get(rv.itemId) : null;
-    // backlog em dia: a conversa abre normal, no fim (sem carregar histórico nem pular pro último item)
-    if (!fromPost && !backTo && !firstPending()) {
-      render();
-      return;
+    // antes de escolher o primeiro pendente, completa a leitura da fila neste aparelho
+    if (!fromPost && !backTo) {
+      const pathId = app.pathId;
+      if (app.loading) await app.loading;
+      if (app.pathId !== pathId || !app.st || !app.st.startConfirmed) return;
+      const t0 = readThread();
+      const need = coverTarget();
+      const loaded = !!(t0 && t0.hasMore && t0.oldestTs > need);
+      if (loaded) await loadHistory(need, 'Lendo a fila neste aparelho');
+      if (app.pathId !== pathId || !app.st || !app.st.startConfirmed) return;
+      // backlog em dia: a conversa fica no fim, sem pular pro último item
+      if (!firstPending()) {
+        const sc = loaded && scroller();
+        if (sc) sc.scrollTop = isReversed(sc) ? 0 : sc.scrollHeight;
+        render();
+        return;
+      }
     }
     if (fromPost) select(picked);
     else if (!backTo) select(firstPending());
