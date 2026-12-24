@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram DM Backlog Assistant
 // @namespace    ig-backlog-assistant
-// @version      2.4.12
+// @version      2.4.13
 // @description  Fila dos compartilhamentos recebidos numa DM, do mais antigo pro mais novo, com pulo instantâneo, destaque, progresso salvo e resposta rápida pelo visualizador. Só age no Instagram quando você aciona um botão ou atalho do painel.
 // @homepageURL  https://github.com/calmoon/instagram-backlog-assistant
 // @supportURL   https://github.com/calmoon/instagram-backlog-assistant/issues
@@ -3349,6 +3349,28 @@
     }
     return null;
   }
+  // No primeiro vídeo aberto depois de carregar a página, o Instagram dá foco na caixa de mensagem da DM,
+  // que está atrás do player: o teclado abre à toa e o que se digita cai nela. Tira na hora se o último
+  // toque foi na mídia de uma mensagem (o foco chega antes do player) ou se o player já está na tela.
+  let mediaTapAt = 0; // último toque na tela, se foi na mídia de uma mensagem (senão, 0)
+  window.addEventListener(
+    'pointerdown',
+    (e) => {
+      const b = e.target && e.target.closest && e.target.closest(SEL.message) && e.target.closest('[role="button"]');
+      mediaTapAt = b && b.getBoundingClientRect().height > 80 ? Date.now() : 0;
+    },
+    true
+  );
+  function dropComposerFocus() {
+    const a = document.activeElement;
+    if (!a || !isPhone() || !a.closest || a.closest('#iba-root')) return;
+    const box = a.closest(SEL.composer);
+    if (box && (Date.now() - mediaTapAt < 3000 || playerReplyBox())) {
+      log('Foco na caixa da DM atrás do player: removido');
+      a.blur();
+    }
+  }
+  document.addEventListener('focusin', dropComposerFocus, true);
   // a mensagem tocada por último é a que o player abre
   window.addEventListener(
     'pointerdown',
@@ -3374,6 +3396,7 @@
     const run = () => {
       // (checkPhonePlayer também reposiciona a pílula conforme o cabeçalho do player assenta)
       if (app.pathId) checkPhonePlayer();
+      dropComposerFocus(); // o foco pode ter vindo pouco antes de o player surgir
       if (++n < 45) watchTimer = setTimeout(run, 60);
     };
     watchTimer = setTimeout(run, 60);
@@ -4495,14 +4518,16 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     pill.animate([{ opacity: 0 }, { opacity: 1 }], { id: 'iba-fade', duration: 200, easing: 'ease-out' });
   }
   // A pílula antiga (ghost) esmaece parada onde estava, com o visual que tinha, e sai da página.
-  function ghostOut(root, ghost, oldRect) {
+  // at: ms já corridos, se ela estava no meio do fade.
+  function ghostOut(root, ghost, oldRect, at = 0) {
     if (!oldRect || !oldRect.width || reduceMotion() || typeof ghost.animate !== 'function') return;
     ghost.classList.add('iba-ghost');
     ghost.style.cssText += `;position:fixed;left:${oldRect.left}px;top:${oldRect.top}px;width:${oldRect.width}px;height:${oldRect.height}px;margin:0;pointer-events:none`;
     root.appendChild(ghost);
-    ghost
-      .animate([{ opacity: 1 }, { opacity: 0, transform: 'scale(.98)' }], { duration: 150, easing: 'ease-in', fill: 'forwards' })
-      .finished.catch(() => {})
+    const out = ghost.animate([{ opacity: 1 }, { opacity: 0, transform: 'scale(.98)' }], { duration: 150, easing: 'ease-in', fill: 'forwards' });
+    if (at) out.currentTime = at;
+    out.finished
+      .catch(() => {})
       .then(() => ghost.remove());
   }
   // Esconde a pílula enquanto o lugar novo dela ainda não existe (animado = esmaece como no crossfade).
@@ -5466,6 +5491,9 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     // pílula aparecendo: outro redesenho logo em seguida continua o fade de onde estava
     const fade = prevKind === 'pill' && prev.getAnimations().find((a) => a.id === 'iba-fade' && a.playState === 'running');
     const fadeAt = fade ? fade.currentTime || 0 : null;
+    // pílula sumindo: a antiga termina o fade mesmo que a nova já tenha sido criada
+    const out = prevKind === 'pill' && prev.getAnimations().find((a) => a.id === 'iba-out' && a.playState === 'running');
+    const outAt = out ? out.currentTime || 0 : null;
     rendering = true;
     try {
       renderNow(soft);
@@ -5493,6 +5521,7 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
       // a antiga já tinha sumido (× do player, ou à espera do cabeçalho dele): a nova só aparece,
       // a não ser que ela também esteja à espera (applyPos a escondeu)
       if (prev && prev.dataset.ibaHidden) {
+        if (outAt != null) ghostOut(root, prev, prevRect, outAt);
         if (!panel.dataset.ibaHidden) fadeInPill(panel);
       } else if (prev && panel.dataset.ibaHidden) ghostOut(root, prev, prevRect);
       else if (prev) {
