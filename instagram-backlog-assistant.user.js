@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram DM Backlog Assistant
 // @namespace    ig-backlog-assistant
-// @version      2.4.7
+// @version      2.4.8
 // @description  Fila dos compartilhamentos recebidos numa DM, do mais antigo pro mais novo, com pulo instantâneo, destaque, progresso salvo e resposta rápida pelo visualizador. Só age no Instagram quando você aciona um botão ou atalho do painel.
 // @homepageURL  https://github.com/calmoon/instagram-backlog-assistant
 // @supportURL   https://github.com/calmoon/instagram-backlog-assistant/issues
@@ -875,7 +875,7 @@
         h(
           'div',
           { class: 'iba-row' },
-          h('button', { class: 'iba-btn sm', title: 'Não sincroniza esta conversa até recarregar a página', onclick: () => ((sync.deferred[c.id] = true), close()) }, 'Decidir depois')
+          h('button', { class: 'iba-btn sm', title: 'Não sincroniza esta conversa até recarregar a página ou usar "Sincronizar agora"', onclick: () => ((sync.deferred[c.id] = true), close(), paintSync()) }, 'Decidir depois')
         )
       )
     );
@@ -1023,6 +1023,7 @@
   function syncStatusText() {
     if (sync.running) return 'Sincronizando…';
     if (sync.error) return `⚠️ ${sync.error}`;
+    if (sync.deferred[app.pathId]) return '⏸ Esta conversa não está sincronizando: falta escolher qual progresso manter. Use "Sincronizar agora".';
     if (sync.lastAt) return `Sincronizado às ${new Date(sync.lastAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`;
     return 'Aguardando a primeira sincronização';
   }
@@ -1057,7 +1058,7 @@
       h(
         'div',
         { class: 'iba-row' },
-        h('button', { class: 'iba-btn sm', onclick: () => runSync() }, '⟳ Sincronizar agora'),
+        h('button', { class: 'iba-btn sm', onclick: () => ((sync.deferred = {}), runSync()) }, '⟳ Sincronizar agora'),
         h('button', { class: 'iba-btn sm', onclick: disconnectSync }, 'Desconectar')
       )
     );
@@ -3806,11 +3807,18 @@
     const from = t.hasMore ? t.oldestTs : 0;
     const to = +t.nodes[t.nodes.length - 1].timestamp_ms;
     const c = coverOf();
-    if (c && from > c.to) return; // buraco entre o que já foi lido e o que está carregado
+    app.coverGap = !!(c && from > c.to); // buraco entre o que já foi lido e o que está carregado
+    if (app.coverGap) return;
     const next = c ? { from: Math.min(c.from, from), to: Math.max(c.to, to) } : { from, to };
     if (!c || c.from !== next.from || c.to !== next.to) storage.set('cover:' + app.pathId, next);
   }
   // Até onde falta carregar pra fila estar completa: o início dela ou, se já foi lida, o fim do trecho lido.
+  // A fila ainda não foi toda lida neste aparelho: as contagens e o primeiro pendente seriam parciais.
+  function queuePartial() {
+    if (!app.pathId || !app.st || !app.st.startConfirmed) return false;
+    const c = coverOf();
+    return !c || c.from > app.st.startTs || !!app.coverGap;
+  }
   function coverTarget() {
     const c = coverOf();
     return c && c.from <= app.st.startTs ? c.to : app.st.startTs;
@@ -3826,6 +3834,7 @@
     app.partnerName = '';
     app.sc = null;
     app.located = null;
+    app.coverGap = false;
     app.previewItem = null;
     app.items = new Map();
     for (const it of storage.get('items:' + pathId, [])) app.items.set(it.id, it);
@@ -4141,6 +4150,10 @@
 .iba-prog b{color:#f5f5f5;font-size:15px}
 .iba-bar{height:6px;background:#333336;border-radius:3px;overflow:hidden;margin-bottom:12px}
 .iba-bar>i{display:block;height:100%;background:linear-gradient(90deg,#0095f6,#58c322);border-radius:3px}
+.iba-reading{display:flex;align-items:center;gap:7px;font-size:13px;font-weight:600;color:#f5f5f5;margin-bottom:6px}
+.iba-mini-spin{display:inline-block;flex:none;box-sizing:border-box;width:13px;height:13px;border-radius:50%;border:2px solid rgba(255,255,255,.25);border-top-color:#fff;animation:iba-spin .9s linear infinite}
+.iba-partial{opacity:.5}
+.iba-partial .iba-bar>i{background:#8e8e93}
 .iba-card{background:#2a2a2d;border-radius:12px;padding:10px 12px;margin-bottom:10px;border:1px solid #2a2a2d}
 .iba-card.done{border-color:#2d6a1c}
 .iba-card.start{border-color:#58c322}
@@ -4634,8 +4647,10 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     paintStatus();
   }
   function paintStatus() {
+    // sem exigir que já esteja na página: os painéis chamam isto antes de serem montados, e a linha
+    // nasceria vazia a cada redesenho (piscava durante a leitura da fila)
     const el = app.statusEl;
-    if (!el || !el.isConnected) return;
+    if (!el) return;
     el.textContent = '';
     if (!app.statusText) return;
     el.append(app.statusText);
@@ -4963,22 +4978,44 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     app.listScroll = list.scrollTop;
   }
 
+  // Indicador giratório. O painel é redesenhado durante a leitura: o atraso negativo faz o giro continuar
+  // de onde estava, em vez de recomeçar a cada redesenho.
+  const miniSpin = () => h('span', { class: 'iba-mini-spin', style: `animation-delay:-${Date.now() % 900}ms` });
   function mainBody() {
     const body = h('div', { class: 'iba-body' });
     const q = queue();
     const cur = currentItem(q);
     const done = q.filter(isDone).length;
     const left = q.length - done;
+    const partial = queuePartial();
+    const reading = partial && !!app.loading;
 
-    body.append(
-      h('div', { class: 'iba-prog' }, h('span', null, h('b', null, `${done}`), ` de ${q.length} feitos`), h('span', null, left ? `${left} restantes` : 'tudo em dia'))
-    );
-    body.append(h('div', { class: 'iba-bar' }, h('i', { style: `width:${q.length ? (done / q.length) * 100 : 0}%` })));
+    if (reading) {
+      // contagens crescendo: esmaecidas e com "até agora", pra não parecerem as finais
+      body.append(h('div', { class: 'iba-reading' }, miniSpin(), 'Lendo a fila…'));
+      body.append(
+        h(
+          'div',
+          { class: 'iba-partial' },
+          h('div', { class: 'iba-prog' }, h('span', null, h('b', null, `${done}`), ` de ${q.length} feitos até agora`), h('span', null, `${left} restantes`)),
+          h('div', { class: 'iba-bar' }, h('i', { style: `width:${q.length ? (done / q.length) * 100 : 0}%` }))
+        )
+      );
+    } else {
+      body.append(
+        h('div', { class: 'iba-prog' }, h('span', null, h('b', null, `${done}`), ` de ${q.length} feitos`), h('span', null, left ? `${left} restantes` : partial ? '' : 'tudo em dia'))
+      );
+      body.append(h('div', { class: 'iba-bar' }, h('i', { style: `width:${q.length ? (done / q.length) * 100 : 0}%` })));
+      // leitura cancelada (Esc) ou interrompida
+      if (partial) body.append(h('div', { class: 'iba-warn' }, 'Contagem parcial: a fila não foi toda lida. ', h('a', { onclick: () => resume() }, 'Ler o resto')));
+    }
 
-    if (!q.length) {
+    if (reading) {
+      // sem item nem botões: o atual ainda pode não ser o primeiro pendente de verdade
+    } else if (!q.length) {
       body.append(h('div', { class: 'iba-empty' }, h('b', null, '📭'), 'Nenhum item na fila com os filtros atuais.'));
     } else {
-      if (!left) body.append(h('div', { class: 'iba-empty' }, h('b', null, '🎉'), 'Tudo em dia! Novos compartilhamentos entram no fim da fila sozinhos.'));
+      if (!left && !partial) body.append(h('div', { class: 'iba-empty' }, h('b', null, '🎉'), 'Tudo em dia! Novos compartilhamentos entram no fim da fila sozinhos.'));
       if (cur && app.located === false)
         body.append(h('div', { class: 'iba-warn' }, 'Item não encontrado na conversa. ', h('a', { onclick: actCenter }, 'Tentar de novo')));
       if (app.prefs.list) body.append(listView(q, cur));
@@ -5031,7 +5068,7 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
                 },
               },
               `${T.icon} ${T.plural} `,
-              h('small', null, `${c.p}/${c.n}`)
+              h('small', reading ? { class: 'iba-partial' } : null, `${c.p}/${c.n}${reading ? '…' : ''}`)
             )
           );
         }
@@ -5269,6 +5306,8 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
       app.st && app.st.undo.length,
       app.sorted.length,
       app.partnerName,
+      queuePartial(),
+      !!app.loading,
     ]);
   }
 
@@ -5381,7 +5420,17 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     if (app.view === 'main' && app.prefs.collapsed) {
       const q = queue();
       const done = q.filter(isDone).length;
-      root.append(h('button', { class: 'iba-pill', title: 'Abrir painel (H)', onclick: toggleCollapse }, '📥', `${done}/${q.length}`, h('small', null, `${q.length - done} restantes`), testBadge()));
+      const reading = queuePartial() && app.loading;
+      root.append(
+        h(
+          'button',
+          { class: 'iba-pill', title: 'Abrir painel (H)', onclick: toggleCollapse },
+          reading ? miniSpin() : '📥',
+          reading ? h('span', { class: 'iba-partial' }, `${done}/${q.length}…`) : `${done}/${q.length}`,
+          h('small', null, reading ? 'lendo a fila' : `${q.length - done} restantes`),
+          testBadge()
+        )
+      );
       applyPos(root);
       return;
     }
