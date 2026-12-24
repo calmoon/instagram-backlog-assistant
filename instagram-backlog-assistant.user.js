@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram DM Backlog Assistant
 // @namespace    ig-backlog-assistant
-// @version      2.4.11
+// @version      2.4.12
 // @description  Fila dos compartilhamentos recebidos numa DM, do mais antigo pro mais novo, com pulo instantâneo, destaque, progresso salvo e resposta rápida pelo visualizador. Só age no Instagram quando você aciona um botão ou atalho do painel.
 // @homepageURL  https://github.com/calmoon/instagram-backlog-assistant
 // @supportURL   https://github.com/calmoon/instagram-backlog-assistant/issues
@@ -3492,11 +3492,31 @@
       render();
     }
   }
+  // O player já está entrando, mas o vídeo dele ainda carrega (até ~1 s): a pílula da conversa some já,
+  // sem esperar o vídeo. Se o player sumir ou o vídeo não vier, ela volta.
+  function earlyPillOut(open) {
+    if (open || app.phonePlayer) return void (app.pillEarly = 0);
+    const root = document.getElementById('iba-root');
+    const pill = root && root.querySelector(':scope > .iba-pill:not(.iba-ghost)');
+    if (app.pillEarly) {
+      if (playerReplyBox() && Date.now() - app.pillEarly < 5000) return;
+      app.pillEarly = 0;
+      if (pill && pill.dataset.ibaHidden) revealPill(root, pill, root.style.left, root.style.right, root.style.top);
+      return;
+    }
+    const tap = app.lastTap;
+    if (!pill || !isPhone() || app.view !== 'main' || root.dataset.spot !== 'slot' || !tap || tap.early || Date.now() - tap.at > 3000) return;
+    if (!queue().includes(app.msgToItem.get(tap.id)) || !playerReplyBox()) return;
+    tap.early = true; // uma vez por toque
+    app.pillEarly = Date.now();
+    hidePill(pill, true);
+  }
   // A cada ciclo: percebe o player abrindo/fechando, e o item virando "respondido/reagido" pelos
   // controles do próprio player (com "Avançar sozinho", marca como feito e abre o próximo).
   function checkPhonePlayer() {
     if (app.playerBusy || app.viewerActive) return;
     const open = !!(app.st && app.st.startConfirmed && app.view === 'main' && phonePlayerOpen());
+    earlyPillOut(open);
     if (open && !app.phonePlayer) {
       const tap = app.lastTap && Date.now() - app.lastTap.at < 8000 ? app.lastTap : null;
       const it = tap && app.msgToItem.get(tap.id);
@@ -4470,7 +4490,13 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     if (pill.getAnimations().some((a) => a.id === 'iba-fade' && a.playState === 'running')) return;
     const nr = pill.getBoundingClientRect();
     if (Math.abs(oldRect.left - nr.left) + Math.abs(oldRect.top - nr.top) <= 2) return;
-    const ghost = oldEl === pill ? pill.cloneNode(true) : oldEl;
+    ghostOut(root, oldEl === pill ? pill.cloneNode(true) : oldEl, oldRect);
+    // mesmo esmaecer da troca de painel (ver render): só opacidade, sem subir
+    pill.animate([{ opacity: 0 }, { opacity: 1 }], { id: 'iba-fade', duration: 200, easing: 'ease-out' });
+  }
+  // A pílula antiga (ghost) esmaece parada onde estava, com o visual que tinha, e sai da página.
+  function ghostOut(root, ghost, oldRect) {
+    if (!oldRect || !oldRect.width || reduceMotion() || typeof ghost.animate !== 'function') return;
     ghost.classList.add('iba-ghost');
     ghost.style.cssText += `;position:fixed;left:${oldRect.left}px;top:${oldRect.top}px;width:${oldRect.width}px;height:${oldRect.height}px;margin:0;pointer-events:none`;
     root.appendChild(ghost);
@@ -4478,11 +4504,10 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
       .animate([{ opacity: 1 }, { opacity: 0, transform: 'scale(.98)' }], { duration: 150, easing: 'ease-in', fill: 'forwards' })
       .finished.catch(() => {})
       .then(() => ghost.remove());
-    // mesmo esmaecer da troca de painel (ver render): só opacidade, sem subir
-    pill.animate([{ opacity: 0 }, { opacity: 1 }], { id: 'iba-fade', duration: 200, easing: 'ease-out' });
   }
   // Esconde a pílula enquanto o lugar novo dela ainda não existe (animado = esmaece como no crossfade).
   function hidePill(pill, animated) {
+    if (pill.dataset.ibaHidden) return; // já escondida (ou sumindo): animar de novo partiria dela visível
     pill.style.pointerEvents = 'none';
     pill.dataset.ibaHidden = '1';
     if (pill.getAnimations().some((a) => a.id === 'iba-out')) return;
@@ -4508,7 +4533,9 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     if (reduceMotion() || typeof pill.animate !== 'function') return;
     pill.animate([{ opacity: 0 }, { opacity: 1 }], { id: 'iba-fade', duration: 200, easing: 'ease-out' });
   }
-  // Muda a pílula de lugar com fade (ver crossfadePill).
+  // Muda a pílula de lugar com fade (ver crossfadePill). No meio de um redesenho só posiciona: a pílula
+  // já é outra (talvez com outro visual), e quem esmaece é a antiga (ver render).
+  let rendering = false;
   function placePill(root, left, right, top) {
     const s = root.style;
     if (s.left === left && s.right === right && s.top === top) return;
@@ -4517,7 +4544,7 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     s.left = left;
     s.right = right;
     s.top = top;
-    if (pill) crossfadePill(root, pill, before, pill);
+    if (pill && !rendering) crossfadePill(root, pill, before, pill);
   }
   function applyPos(root) {
     root.classList.toggle('iba-phone', isPhone());
@@ -4556,7 +4583,9 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
         return;
       }
       const mute = !app.playerExpanded && settledMuteRect();
-      if (mute) {
+      // vinda da conversa: primeiro termina de sumir (150 ms), só depois aparece no lugar novo
+      const leaving = spot === 'slot' || (spot === 'pending' && Date.now() - Number(root.dataset.pendingAt || 0) < 160);
+      if (mute && !leaving) {
         const ph = pill ? pill.offsetHeight || 30 : 30;
         const right = `${Math.round(document.documentElement.clientWidth - mute.left + 6)}px`;
         const top = `${Math.round(mute.top + mute.height / 2 - ph / 2)}px`;
@@ -4573,7 +4602,8 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
           if (!pill) return; // redesenho em andamento: decide quando a pílula nova existir
           root.dataset.spot = 'pending';
           root.dataset.pendingAt = String(Date.now());
-          hidePill(pill, true);
+          // a pílula já com o visual do player nasce invisível; quem esmaece é a da conversa (ver render)
+          hidePill(pill, !pill.classList.contains('iba-ppill'));
           return;
         }
         if (spot === 'pending') {
@@ -4619,6 +4649,7 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
       // right conta a partir da área visível, sem a barra de rolagem da página (clientWidth)
       placePill(root, 'auto', Math.max(8, Math.round(document.documentElement.clientWidth - slot.left + (isPhone() ? 4 : 12))) + 'px', Math.max(4, Math.round(slot.cy - ph / 2)) + 'px');
       root.dataset.spot = 'slot';
+      if (app.pillEarly && pill) hidePill(pill, false); // player entrando (earlyPillOut): continua escondida
       return;
     }
     // posição arrastada: presa pela borda de cima (cresce pra baixo) ou de baixo (cresce pra cima),
@@ -5432,7 +5463,15 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     const prevRect = prev ? prev.getBoundingClientRect() : null;
     const prevH = prevRect ? prevRect.height : 0;
     const prevKind = panelKind(prev);
-    renderNow(soft);
+    // pílula aparecendo: outro redesenho logo em seguida continua o fade de onde estava
+    const fade = prevKind === 'pill' && prev.getAnimations().find((a) => a.id === 'iba-fade' && a.playState === 'running');
+    const fadeAt = fade ? fade.currentTime || 0 : null;
+    rendering = true;
+    try {
+      renderNow(soft);
+    } finally {
+      rendering = false;
+    }
     const panel = root.querySelector(':scope > .iba-panel, :scope > .iba-pill');
     if (!panel || panel === prev || collapseAnimating || reduceMotion() || typeof panel.animate !== 'function') return;
     const kind = panelKind(panel);
@@ -5455,7 +5494,14 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
       // a não ser que ela também esteja à espera (applyPos a escondeu)
       if (prev && prev.dataset.ibaHidden) {
         if (!panel.dataset.ibaHidden) fadeInPill(panel);
-      } else if (prev) crossfadePill(root, prev, prevRect, panel);
+      } else if (prev && panel.dataset.ibaHidden) ghostOut(root, prev, prevRect);
+      else if (prev) {
+        crossfadePill(root, prev, prevRect, panel);
+        if (fadeAt != null && !panel.getAnimations().length) {
+          fadeInPill(panel);
+          for (const a of panel.getAnimations()) a.currentTime = fadeAt;
+        }
+      }
       return;
     }
     const newH = panel.getBoundingClientRect().height;
