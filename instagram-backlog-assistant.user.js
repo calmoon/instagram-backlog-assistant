@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram DM Backlog Assistant
 // @namespace    ig-backlog-assistant
-// @version      2.4.13
+// @version      2.4.14
 // @description  Fila dos compartilhamentos recebidos numa DM, do mais antigo pro mais novo, com pulo instantâneo, destaque, progresso salvo e resposta rápida pelo visualizador. Só age no Instagram quando você aciona um botão ou atalho do painel.
 // @homepageURL  https://github.com/calmoon/instagram-backlog-assistant
 // @supportURL   https://github.com/calmoon/instagram-backlog-assistant/issues
@@ -3352,10 +3352,13 @@
   // No primeiro vídeo aberto depois de carregar a página, o Instagram dá foco na caixa de mensagem da DM,
   // que está atrás do player: o teclado abre à toa e o que se digita cai nela. Tira na hora se o último
   // toque foi na mídia de uma mensagem (o foco chega antes do player) ou se o player já está na tela.
+  // O mesmo acontece ao abrir uma conversa pela caixa de entrada: tira se ainda não houve toque dentro dela.
   let mediaTapAt = 0; // último toque na tela, se foi na mídia de uma mensagem (senão, 0)
+  let tapPath = ''; // endereço em que foi o último toque
   window.addEventListener(
     'pointerdown',
     (e) => {
+      tapPath = location.pathname;
       const b = e.target && e.target.closest && e.target.closest(SEL.message) && e.target.closest('[role="button"]');
       mediaTapAt = b && b.getBoundingClientRect().height > 80 ? Date.now() : 0;
     },
@@ -3365,8 +3368,8 @@
     const a = document.activeElement;
     if (!a || !isPhone() || !a.closest || a.closest('#iba-root')) return;
     const box = a.closest(SEL.composer);
-    if (box && (Date.now() - mediaTapAt < 3000 || playerReplyBox())) {
-      log('Foco na caixa da DM atrás do player: removido');
+    if (box && (tapPath !== location.pathname || Date.now() - mediaTapAt < 3000 || playerReplyBox())) {
+      log('Foco na caixa da DM sem toque nela: removido');
       a.blur();
     }
   }
