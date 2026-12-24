@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram DM Backlog Assistant
 // @namespace    ig-backlog-assistant
-// @version      2.4.9
+// @version      2.4.10
 // @description  Fila dos compartilhamentos recebidos numa DM, do mais antigo pro mais novo, com pulo instantâneo, destaque, progresso salvo e resposta rápida pelo visualizador. Só age no Instagram quando você aciona um botão ou atalho do painel.
 // @homepageURL  https://github.com/calmoon/instagram-backlog-assistant
 // @supportURL   https://github.com/calmoon/instagram-backlog-assistant/issues
@@ -656,8 +656,9 @@
       }
     },
   };
-  // decided: lado escolhido no aviso de conflito, por conversa · deferred: "decidir depois" (até recarregar)
-  const sync = { token: '', gistId: '', user: '', running: null, again: false, timer: 0, lastAt: 0, error: '', statusEl: null, decided: {}, deferred: {} };
+  // decided: lado escolhido no aviso de conflito, por conversa · pending: conversas em conflito na última
+  // sincronização (não enviam nem recebem) · deferred: "decidir depois", só não pergunta (até recarregar)
+  const sync = { token: '', gistId: '', user: '', running: null, again: false, timer: 0, lastAt: 0, error: '', statusEl: null, setupEl: null, decided: {}, pending: {}, deferred: {} };
   (async () => {
     sync.token = (await gmApi.get('syncToken', '')) || '';
     sync.gistId = (await gmApi.get('syncGist', '')) || '';
@@ -898,8 +899,8 @@
     stSnap = snapOf(app.st);
     if (!wasConfirmed && app.st.startConfirmed && (app.view === 'pill' || app.view === 'setup')) {
       app.view = 'main';
+      resume(); // antes de desenhar: o painel já nasce em "Lendo a fila…"
       render();
-      resume();
       return;
     }
     if (wasConfirmed && !app.st.startConfirmed) app.view = 'pill';
@@ -922,6 +923,8 @@
         const out = { v: 1, threads: {} };
         let remoteChanged = !remote;
         const conflicts = [];
+        const pending = {};
+        const afterWrite = [];
         for (const id of new Set([...localThreadIds(), ...Object.keys(threads)])) {
           let L = syncPart(id === app.pathId && app.st ? app.st : storage.get('state:' + id, null));
           let R = threads[id] || {};
@@ -931,7 +934,9 @@
           const rk = startKey(R);
           if (choice) {
             // o usuário escolheu um dos lados: vale ele inteiro (como a nuvem de saves de jogo)
-            delete sync.decided[id];
+            // (a escolha pelo aparelho só é esquecida depois de chegar na nuvem; se o envio falhar, tenta de novo)
+            if (choice === 'cloud') delete sync.decided[id];
+            else afterWrite.push(() => delete sync.decided[id]);
             M = choice === 'cloud' ? Object.assign({ manual: {}, manualAt: {} }, R) : Object.assign({}, L, { startAt: Date.now() });
           } else {
             if (lk && rk && lk !== rk) {
@@ -941,6 +946,7 @@
               if (base === lk) L = Object.assign({}, L, { startAt: 0 });
               else if (base === rk) R = Object.assign({}, R, { startAt: 0 });
               else {
+                pending[id] = true;
                 if (!sync.deferred[id]) conflicts.push({ id, L, R });
                 out.threads[id] = threads[id];
                 continue;
@@ -951,12 +957,17 @@
           out.threads[id] = M;
           if (canon(M) !== canon(threads[id] || {})) remoteChanged = true;
           if (canon(M) !== canon(L)) applyMerged(id, M);
-          setBase(id, M);
+          // a base é o que a nuvem tem: se o início ainda vai ser enviado, só vale depois que o envio der certo
+          // (senão, com o envio falho, a próxima sincronização acharia que foi a nuvem que mudou)
+          if (startKey(M) === rk) setBase(id, M);
+          else afterWrite.push(() => setBase(id, M));
         }
         if (remoteChanged) {
           out.updated = Date.now();
           await writeRemote(out);
         }
+        for (const fn of afterWrite) fn();
+        sync.pending = pending;
         sync.lastAt = Date.now();
         sync.error = '';
         // só pergunta sobre a conversa aberta; as outras ficam como estão até serem abertas
@@ -974,6 +985,7 @@
         }
       }
     })();
+    paintSync(); // "Sincronizando…"
     return sync.running;
   }
   function scheduleSync(ms) {
@@ -1023,12 +1035,39 @@
   function syncStatusText() {
     if (sync.running) return 'Sincronizando…';
     if (sync.error) return `⚠️ ${sync.error}`;
-    if (sync.deferred[app.pathId]) return '⏸ Esta conversa não está sincronizando: falta escolher qual progresso manter. Use "Sincronizar agora".';
+    if (sync.pending[app.pathId]) return '⏸ Conversa em conflito: falta escolher o progresso';
     if (sync.lastAt) return `Sincronizado às ${new Date(sync.lastAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`;
     return 'Aguardando a primeira sincronização';
   }
+  // Nome das conversas já abertas neste aparelho (não vai pra nuvem): serve pra dizer quais estão em conflito.
+  function rememberName() {
+    if (!app.pathId || !app.partnerName) return;
+    const names = storage.get('names', {});
+    if (names[app.pathId] === app.partnerName) return;
+    names[app.pathId] = app.partnerName;
+    storage.set('names', names);
+  }
+  // Na tela de configurar, já conectado: diz o que se sabe da nuvem sobre esta conversa.
+  function paintSetupSync() {
+    const el = sync.setupEl;
+    if (!el) return;
+    el.textContent = '';
+    if (sync.error) el.append(h('span', null, `⚠️ ${sync.error}`), h('button', { class: 'iba-btn sm', onclick: () => runSync() }, 'Tentar de novo'));
+    else if (sync.lastAt) el.append(h('span', null, 'Sincronização ligada. Esta conversa ainda não tem fila na nuvem.'));
+    else el.append(miniSpin(), h('span', null, 'Procurando a fila na nuvem…'));
+  }
   function paintSync() {
-    if (sync.statusEl && sync.statusEl.isConnected) sync.statusEl.textContent = syncStatusText();
+    paintSetupSync();
+    const el = sync.statusEl;
+    if (!el) return;
+    el.textContent = syncStatusText();
+    const others = Object.keys(sync.pending).filter((id) => id !== app.pathId);
+    if (!others.length || sync.running || sync.error) return;
+    const names = storage.get('names', {});
+    el.append(h('br'), 'Em conflito: ');
+    others.forEach((id, i) =>
+      el.append(i ? ', ' : '', h('a', { href: `/direct/t/${id}/${location.search}`, title: 'Abrir a conversa e escolher qual progresso manter' }, names[id] || 'outra conversa'))
+    );
   }
   // Seção "Sincronização" dentro de Opções.
   function syncSection() {
@@ -1051,14 +1090,15 @@
       );
       return box;
     }
-    sync.statusEl = h('small', { class: 'iba-sync-st' }, syncStatusText());
+    sync.statusEl = h('small', { class: 'iba-sync-st' });
+    paintSync();
     box.append(
       h('small', null, `Conectado${sync.user ? ' como @' + sync.user : ''}.`),
       sync.statusEl,
       h(
         'div',
         { class: 'iba-row' },
-        h('button', { class: 'iba-btn sm', onclick: () => ((sync.deferred = {}), runSync()) }, '⟳ Sincronizar agora'),
+        h('button', { class: 'iba-btn sm', onclick: () => (delete sync.deferred[app.pathId], runSync()) }, '⟳ Sincronizar agora'),
         h('button', { class: 'iba-btn sm', onclick: disconnectSync }, 'Desconectar')
       )
     );
@@ -3644,6 +3684,7 @@
   function openSetup() {
     if (!app.st) app.st = normalizeState(storage.get('state:' + app.pathId, null));
     app.view = 'setup';
+    app.setupImport = false;
     app.previewItem = null;
     render();
   }
@@ -3805,6 +3846,7 @@
   const coverOf = () => storage.get('cover:' + app.pathId, null);
   function noteCover(t) {
     if (!app.pathId) return;
+    rememberName();
     const from = t.hasMore ? t.oldestTs : 0;
     const to = +t.nodes[t.nodes.length - 1].timestamp_ms;
     const c = coverOf();
@@ -4226,6 +4268,10 @@
 .iba-input{background:#2a2a2d;border:1px solid #48484b;color:#fff;border-radius:9px;padding:7px 8px;flex:1;color-scheme:dark;font:inherit}
 .iba-h{font-weight:700;font-size:14px;margin-bottom:4px}
 .iba-p{font-size:12px;color:#a8a8a8;margin:0 0 10px}
+.iba-link{color:#4cb5f9}
+.iba-import{display:flex;align-items:center;gap:10px;background:#2a2a2d;border-radius:10px;padding:8px 8px 8px 12px;margin:14px 0 4px;font-size:12.5px;line-height:1.35;color:#ddd;min-height:32px}
+.iba-import>span:not(.iba-mini-spin){flex:1}
+.iba-import .iba-btn{flex:none;padding:7px 12px}
 .iba-or{font-size:11px;color:#777;text-align:center;margin:8px 0}
 .iba-empty{text-align:center;padding:14px 6px;color:#ccc}
 .iba-empty b{display:block;font-size:22px;margin-bottom:4px}
@@ -5138,7 +5184,31 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     return body;
   }
 
+  // Aparelho novo, com a fila já na nuvem: tela só do token, separada da escolha da data.
+  function importBody() {
+    const body = h('div', { class: 'iba-body' });
+    const input = h('input', { type: 'password', class: 'iba-input', placeholder: 'Cole o token aqui', autocomplete: 'off' });
+    const go = h('button', { class: 'iba-btn primary', onclick: () => connect() }, 'Trazer fila');
+    const connect = () => {
+      if (!input.value.trim() || go.disabled) return;
+      go.disabled = input.disabled = true;
+      go.textContent = 'Conectando…';
+      connectSync(input.value);
+    };
+    input.addEventListener('keydown', (e) => e.key === 'Enter' && connect());
+    body.append(
+      h('div', { class: 'iba-h' }, 'Trazer de outro aparelho'),
+      h('p', { class: 'iba-p' }, 'Use um token da mesma conta do GitHub que você conectou lá.'),
+      h('div', { class: 'iba-row' }, input),
+      h('div', { class: 'iba-row' }, h('button', { class: 'iba-btn', onclick: () => ((app.setupImport = false), render()) }, '← Voltar'), go),
+      h('p', { class: 'iba-p', style: 'margin:10px 0 4px' }, 'Não guardou o token? O GitHub não mostra de novo, mas outro serve. ', h('a', { class: 'iba-link', href: SYNC.tokenUrl, target: '_blank', rel: 'noopener' }, 'Criar token'))
+    );
+    return body;
+  }
   function setupBody() {
+    // sem fila nesta conversa: oferece trazer de outro aparelho ou, já conectado, diz se a nuvem tem uma
+    const fresh = !!gmApi.xhr && !(app.st && app.st.startConfirmed);
+    if (fresh && app.setupImport && !sync.token) return importBody();
     const body = h('div', { class: 'iba-body' });
     body.append(h('div', { class: 'iba-h' }, 'Onde começa o backlog?'));
     body.append(h('p', { class: 'iba-p' }, 'Tudo antes do início conta como resolvido. Você pode mudar isso depois.'));
@@ -5153,13 +5223,24 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
       h(
         'div',
         { class: 'iba-row' },
-        h('button', { class: 'iba-btn sm', disabled: busy, onclick: app.picking ? stopPicking : startPicking }, app.picking ? 'Cancelar clique' : '🖱️ Clicar numa mensagem'),
-        h('button', { class: 'iba-btn sm', disabled: busy, title: 'Acha o último item em que você reagiu ou respondeu', onclick: previewSuggestion }, '✨ Sugerir')
+        h('button', { class: 'iba-btn', style: 'flex:1.9', disabled: busy, onclick: app.picking ? stopPicking : startPicking }, app.picking ? 'Cancelar clique' : '🖱️ Clicar numa mensagem'),
+        h('button', { class: 'iba-btn', disabled: busy, title: 'Acha o último item em que você reagiu ou respondeu', onclick: previewSuggestion }, '✨ Sugerir')
       )
     );
-    // já usa em outro aparelho? conectando aqui, a fila desta conversa vem da nuvem (sem configurar de novo)
-    if (!sync.token) body.append(h('p', { class: 'iba-p', style: 'margin-top:12px' }, 'Já usa o Backlog em outro aparelho? Conecte a sincronização antes: a fila desta conversa vem de lá.'));
-    body.append(syncSection());
+    if (fresh && !sync.token)
+      body.append(
+        h(
+          'div',
+          { class: 'iba-import' },
+          h('span', null, 'Já usa em outro aparelho?'),
+          h('button', { class: 'iba-btn sm', onclick: () => ((app.setupImport = true), render()) }, 'Trazer fila')
+        )
+      );
+    else if (fresh) {
+      sync.setupEl = h('div', { class: 'iba-import' });
+      paintSync();
+      body.append(sync.setupEl);
+    }
     return body;
   }
 
