@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram DM Backlog Assistant
 // @namespace    ig-backlog-assistant
-// @version      2.4.10
+// @version      2.4.11
 // @description  Fila dos compartilhamentos recebidos numa DM, do mais antigo pro mais novo, com pulo instantâneo, destaque, progresso salvo e resposta rápida pelo visualizador. Só age no Instagram quando você aciona um botão ou atalho do painel.
 // @homepageURL  https://github.com/calmoon/instagram-backlog-assistant
 // @supportURL   https://github.com/calmoon/instagram-backlog-assistant/issues
@@ -2669,8 +2669,15 @@
     vctl.video = v;
     if (!vctl.raf) vctl.raf = requestAnimationFrame(videoFrame);
   }
+  // Celular: com uma folha por cima do player, os controles e a pílula somem (ficariam na frente dela).
+  function setCovered(on) {
+    if (vctl) vctl.el.classList.toggle('iba-covered', on);
+    const root = document.getElementById('iba-root');
+    if (root) root.classList.toggle('iba-covered', on);
+  }
   function removeVideoControls() {
     if (!vctl) return;
+    setCovered(false);
     cancelAnimationFrame(vctl.raf);
     vctl.el.remove();
     vctl = null;
@@ -2897,6 +2904,7 @@
     const st = vctl.el.style;
     const phone = !app.viewerActive;
     vctl.el.classList.toggle('iba-vc-phone', phone);
+    setCovered(phone && !!playerSheet());
     if (phone) {
       // compacto, logo acima da caixa "Responda a…" do player (abaixo da linha do áudio)
       const reply = playerReplyBox();
@@ -3328,6 +3336,19 @@
   // (a cópia da tela usada no véu também tem essa caixa: não conta)
   const playerReplyBox = () => realOnes('[placeholder^="Responda a"], [placeholder^="Reply to"]').find((x) => x.getBoundingClientRect().height > 0) || null;
   const phonePlayerOpen = () => isPhone() && !!phoneReelVideo() && !!playerReplyBox();
+  // Folha do Instagram por cima do player (comentários, compartilhar, "mais"): o fundo dela cobre também a
+  // caixa "Responda a…". Devolve esse fundo, ou null.
+  function playerSheet() {
+    const box = playerReplyBox();
+    if (!box) return null;
+    const r = box.getBoundingClientRect();
+    const top = document.elementsFromPoint(r.left + r.width / 2, r.top + r.height / 2).find((e) => !e.closest('#iba-root, #iba-vctl, #iba-busy, #iba-confirm'));
+    if (!top || top.contains(box) || box.contains(top)) return null;
+    for (let e = top; e && e !== document.body && !e.contains(box); e = e.parentElement) {
+      if (getComputedStyle(e).position === 'fixed' && e.offsetHeight >= window.innerHeight * 0.9) return e;
+    }
+    return null;
+  }
   // a mensagem tocada por último é a que o player abre
   window.addEventListener(
     'pointerdown',
@@ -3527,7 +3548,7 @@
     // recolhida (sempre, ao abrir o player): só uma pílula no cabeçalho, pra não cobrir o vídeo
     if (!app.playerExpanded) {
       app.statusEl = null;
-      return h('button', { class: 'iba-pill iba-ppill' + (it && isDone(it) ? ' done' : ''), title: 'Mostrar a barra da fila', onclick: toggle }, it && isDone(it) ? '✓' : '📥', `${i + 1}/${q.length}`);
+      return h('button', { class: 'iba-pill iba-ppill' + (onPost ? '' : ' iba-glass') + (it && isDone(it) ? ' done' : ''), title: 'Mostrar a barra da fila', onclick: toggle }, h('span', null, it && isDone(it) ? '✓' : '📥'), h('span', null, `${i + 1}/${q.length}`));
     }
     const mid = it && isDone(it) ? doneButton(busy) : h('button', { class: 'iba-btn primary iba-done-next' + (it && it.handled ? ' pulse' : ''), disabled: busy || !it, onclick: actDone }, 'Feito ▶');
     app.statusEl = h('div', { class: 'iba-status' });
@@ -4286,6 +4307,8 @@
 .iba-rsp::after{content:'';position:absolute;top:2px;right:2px;width:6px;height:6px;border-radius:50%;background:#ffd60a;pointer-events:none}
 /* controles de vídeo no visualizador: sobre a parte de baixo do vídeo, à esquerda do botão de volume */
 #iba-vctl{position:fixed;z-index:2147482400;pointer-events:none;font:600 12px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#fff;user-select:none}
+#iba-vctl.iba-vc-phone,#iba-root.iba-phone{transition:opacity .15s,visibility .15s}
+#iba-vctl.iba-covered,#iba-root.iba-covered{opacity:0;visibility:hidden}
 #iba-vctl .iba-vc-shade{position:absolute;inset:0;background:linear-gradient(rgba(0,0,0,0),rgba(0,0,0,.45))}
 #iba-vctl .iba-vc-bar{position:absolute;left:12px;right:52px;bottom:12px;height:28px;display:flex;align-items:center;gap:10px;pointer-events:auto;text-shadow:0 1px 3px rgba(0,0,0,.6)}
 #iba-vctl .iba-vc-time{font-variant-numeric:tabular-nums;white-space:nowrap}
@@ -4403,6 +4426,9 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
 .iba-pbar-info .iba-test + .iba-pbar-min{margin-left:2px}
 .iba-ppill{padding:6px 11px;gap:5px;font-size:12px;background:rgba(28,28,30,.8);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}
 .iba-ppill.done{color:#7ee05a}
+/* no player: mesmo visual do botão de som do Instagram, ao lado (32 px, branco translúcido, sem borda) */
+.iba-ppill.iba-glass,.iba-ppill.iba-glass:hover{box-sizing:border-box;height:32px;padding:0 12px;border:0;border-radius:16px;background:rgba(219,219,219,.2);box-shadow:none;-webkit-backdrop-filter:none;backdrop-filter:none;font-weight:600}
+.iba-ppill.iba-glass:not(.done){color:#fff}
 .iba-pbar-row{display:flex;gap:6px}
 .iba-pbar-row .iba-btn{min-height:38px;flex:0 0 auto;padding:0 12px}
 .iba-pbar-row .iba-btn.primary,.iba-pbar-row .done-btn{flex:1}
@@ -5510,8 +5536,9 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
         h(
           'button',
           { class: 'iba-pill', title: 'Abrir painel (H)', onclick: toggleCollapse },
-          reading ? miniSpin() : '📥',
-          reading ? h('span', { class: 'iba-partial' }, `${done}/${q.length}…`) : `${done}/${q.length}`,
+          // (cada parte num elemento: textos soltos vizinhos viram um só no flex, e o espaço entre eles some)
+          reading ? miniSpin() : h('span', null, '📥'),
+          h('span', reading ? { class: 'iba-partial' } : null, `${done}/${q.length}${reading ? '…' : ''}`),
           h('small', null, reading ? 'lendo a fila' : `${q.length - done} restantes`),
           testBadge()
         )
@@ -5660,17 +5687,32 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
       }
       e.preventDefault();
       e.stopImmediatePropagation();
+      // celular: a seta "Voltar" do topo da conversa fica dentro do link do perfil, mas volta de tela
+      const back = e.target.closest('[role="button"], button');
+      if (back && a.contains(back) && back.querySelector('svg[aria-label="Voltar"], svg[aria-label="Back"]')) {
+        confirmLeave(null, '', () => {
+          leaveConfirmed = a;
+          backAllowed = true; // se a seta usar o histórico, não pergunta de novo
+          setTimeout(() => (backAllowed = false), 1200);
+          back.click();
+        });
+        return;
+      }
       confirmLeave(a);
     },
     true
   );
   // Diálogo próprio (o confirm() do navegador trava a página). "Ficar" é o padrão: Enter, Esc ou clique fora.
   // threadName: em vez de um link, o clique foi noutra conversa da lista (a = o botão dela).
-  function confirmLeave(a, threadName) {
+  // onLeave: em vez de um clique, foi o "voltar" do celular (a = null); é o que faz a saída.
+  let closeConfirm = null; // fecha o diálogo aberto (= ficar)
+  function confirmLeave(a, threadName, onLeave) {
+    if (closeConfirm) closeConfirm();
     document.getElementById('iba-confirm')?.remove();
-    const path = threadName ? '' : new URL(a.href).pathname;
+    const path = threadName || !a ? '' : new URL(a.href).pathname;
     const where = path === '/' ? 'a página inicial' : `${path.replace(/\/$/, '')}`;
     const close = () => {
+      closeConfirm = null;
       ov.remove();
       window.removeEventListener('keydown', onKey, true);
     };
@@ -5681,6 +5723,7 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
         class: 'iba-btn sm',
         onclick: () => {
           close();
+          if (onLeave) return onLeave();
           leaveConfirmed = a;
           a.click();
         },
@@ -5694,9 +5737,11 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
         'div',
         { class: 'iba-confirm-box', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Sair da conversa?' },
         h('div', { class: 'iba-h' }, 'Sair da conversa?'),
-        threadName
-          ? h('p', { class: 'iba-p' }, 'Você vai abrir a conversa com ', h('b', null, threadName), '. Ao voltar pra esta, o histórico vai precisar ser carregado de novo.')
-          : h('p', { class: 'iba-p' }, 'Esse link leva pra ', h('b', null, where), '. Ao voltar, o histórico da conversa vai precisar ser carregado de novo.'),
+        onLeave
+          ? h('p', { class: 'iba-p' }, 'O histórico será descarregado. Ao voltar, precisará ser carregado de novo.')
+          : threadName
+          ? h('p', { class: 'iba-p' }, 'Você vai abrir a conversa com ', h('b', null, threadName), '. O histórico da conversa atual será descarregado. Ao voltar, precisará ser carregado de novo.')
+          : h('p', { class: 'iba-p' }, 'Esse link leva pra ', h('b', null, where), '. O histórico desta conversa será descarregado. Ao voltar, precisará ser carregado de novo.'),
         h('div', { class: 'iba-row' }, leave, stay)
       )
     );
@@ -5710,6 +5755,7 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     window.addEventListener('keydown', onKey, true);
     for (const type of ['mousedown', 'mouseup', 'pointerdown', 'pointerup']) ov.addEventListener(type, (e) => e.stopPropagation());
     document.body.appendChild(ov);
+    closeConfirm = close;
     stay.focus();
   }
 
@@ -5752,10 +5798,88 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     // já de volta na conversa: o modal ainda na tela, ou acabou de fechar
     return location.pathname.startsWith(t) && (!!viewerDialog() || Date.now() - leftViewerAt < 4000);
   };
+  /* ---------- "voltar" do celular (botão ou gesto do Android) ----------
+   * O navegador não deixa impedir o "voltar": a URL já mudou quando o popstate chega. Então o evento é
+   * escondido do Instagram (que segue mostrando a conversa), a página avança de volta pra URL dela e o
+   * script pergunta. Com o player de reels aberto (ele não muda a URL), o "voltar" só fecha o player. */
+  const nativePush = history.pushState;
+  const nativeGo = history.go;
+  let backReturning = 0; // avançando de volta pra conversa: o popstate disso também é escondido
+  let backAllowed = false; // saída confirmada: o próximo popstate segue pro Instagram
+  let enteredByApp = false; // a conversa foi aberta por dentro do Instagram (há uma tela dele pra voltar)
+  let backStep = null; // conversa em que foi criado o passo extra no histórico
+  const onThread = () => !!threadPathOf() && location.pathname.startsWith(threadPathOf());
+  // Conversa aberta direto pelo endereço (página recarregada, aba restaurada): o "voltar" trocaria de
+  // página sem popstate nenhum. Um passo extra no histórico, criado no primeiro toque (sem um toque o
+  // navegador pula o passo), faz o "voltar" passar por aqui.
+  window.addEventListener(
+    'click',
+    () => {
+      if (enteredByApp || backStep || !isPhone() || !onThread() || !guardActive()) return;
+      backStep = app.pathId;
+      nativePush.call(history, Object.assign({}, history.state, { ibaStep: true }), '', location.href);
+    },
+    true
+  );
+  function leaveByBack() {
+    backAllowed = true;
+    const step = backStep === app.pathId;
+    backStep = null;
+    nativeGo.call(history, step ? -2 : -1);
+    // sem nada antes da conversa no histórico: vai pra caixa de entrada
+    setTimeout(() => {
+      if (backAllowed && onThread()) location.assign('/direct/inbox/');
+      backAllowed = false;
+    }, 1200);
+  }
+  function onPhoneBack() {
+    if (app.playerBusy) return; // trocando de item, por baixo do véu
+    const sheet = phonePlayerOpen() && playerSheet();
+    if (sheet) return void tapEl(sheet); // tocar no fundo fecha a folha
+    if (phonePlayerOpen()) {
+      startPillClose();
+      watchPlayer();
+      return void closePhonePlayer();
+    }
+    if (closeConfirm) return closeConfirm(); // "voltar" com a pergunta aberta = ficar
+    if (!document.getElementById('iba-confirm')) confirmLeave(null, '', leaveByBack);
+  }
+  window.addEventListener(
+    'popstate',
+    (e) => {
+      if (backReturning && onThread()) {
+        clearTimeout(backReturning);
+        backReturning = 0;
+        e.stopImmediatePropagation();
+        return;
+      }
+      if (backAllowed) {
+        backAllowed = false;
+        return;
+      }
+      const t = threadPathOf();
+      if (!t || !isPhone() || !lastPath.startsWith(t) || !guardActive()) return;
+      const left = !onThread() && !SEL.viewerPath.test(location.pathname);
+      const fromStep = onThread() && backStep === app.pathId && !(history.state && history.state.ibaStep);
+      if (!left && !fromStep) return;
+      e.stopImmediatePropagation();
+      backPendingAt = 0;
+      backReturning = setTimeout(() => {
+        backReturning = 0;
+        // não deu pra avançar de volta: deixa o Instagram seguir pra URL atual
+        if (!onThread()) window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
+      }, 1200);
+      nativeGo.call(history, 1);
+      onPhoneBack();
+    },
+    true
+  );
   for (const method of ['pushState', 'replaceState']) {
     const original = history[method];
     history[method] = function (...args) {
+      const before = location.pathname;
       const result = original.apply(this, args);
+      if (method === 'pushState' && location.pathname !== before && location.pathname.startsWith('/direct/t/')) enteredByApp = true;
       notePath();
       setTimeout(onUrlChange, 0);
       return result;
