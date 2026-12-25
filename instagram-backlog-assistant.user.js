@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram DM Backlog Assistant
 // @namespace    ig-backlog-assistant
-// @version      2.5.1
+// @version      2.6.0
 // @description  Fila dos compartilhamentos recebidos numa DM, do mais antigo pro mais novo, com pulo instantâneo, destaque, progresso salvo e resposta rápida pelo visualizador. Só age no Instagram quando você aciona um botão ou atalho do painel.
 // @homepageURL  https://github.com/calmoon/instagram-backlog-assistant
 // @supportURL   https://github.com/calmoon/instagram-backlog-assistant/issues
@@ -344,7 +344,9 @@
     const hasMore = pi.has_next_page !== false || pi.has_previous_page === true;
     const viewer = deref(src, th, 'viewer');
     let me = viewer && viewer.interop_messaging_user_fbid ? String(viewer.interop_messaging_user_fbid) : null;
-    if (!me && app.pathId) {
+    const group = th.is_group === true;
+    if (group) readGroup(src, th, nodes, me);
+    if (!me && app.pathId && !group) {
       // nas DMs 1:1 a URL usa o id da outra pessoa
       const other = nodes.find((n) => String(n.sender_fbid) !== app.pathId);
       if (other) me = String(other.sender_fbid);
@@ -358,7 +360,49 @@
     const index = new Map(nodes.map((n, i) => [msgIdOf(n), i]));
     // usado pela trava do envio real no teste: qualquer mensagem da outra pessoa (ou "me" desconhecido) = conversa real
     app.threadHasOther = !me || nodes.some((n) => String(n.sender_fbid) !== me);
-    return { src, nodes, index, hasMore, me, oldestTs: nodes.length ? +nodes[0].timestamp_ms : Infinity };
+    return { src, nodes, index, hasMore, me, group, oldestTs: nodes.length ? +nodes[0].timestamp_ms : Infinity };
+  }
+
+  /* ---------- grupos ----------
+   * Cada item guarda quem mandou (it.by = id da pessoa). app.people: id → {n: nome, u: @, pic: foto}. Nome
+   * e @ ficam salvos por conversa (quem saiu do grupo continua com nome nos itens antigos); a foto, não: o
+   * endereço dela vence. */
+  function readGroup(src, th, nodes, me) {
+    app.isGroup = true;
+    let changed = false;
+    const learn = (id, name, ud) => {
+      id = String(id || '');
+      if (!id || id === me) return;
+      const old = app.people[id];
+      if (old && old.pic) return; // já conhecida nesta visita
+      const p = { n: name || (ud && (ud.full_name || ud.username)) || (old && old.n) || '', u: (ud && ud.username) || (old && old.u) || '' };
+      if (!old || old.n !== p.n || old.u !== p.u) changed = true;
+      app.people[id] = { ...p, pic: (ud && ud.profile_pic_url) || '' };
+    };
+    for (const u of derefAll(src, th, 'users')) learn(u.interop_messaging_user_fbid, '', u);
+    for (const n of nodes) {
+      const known = app.people[String(n.sender_fbid)];
+      if (known && known.pic) continue;
+      const s = deref(src, n, 'sender');
+      if (s) learn(n.sender_fbid, s.name, deref(src, s, 'user_dict'));
+    }
+    if (changed) storage.set('people:' + app.pathId, Object.fromEntries(Object.entries(app.people).map(([id, p]) => [id, { n: p.n, u: p.u }])));
+    app.partnerName = th.thread_title || Object.values(app.people).map((p) => p.n || p.u).filter(Boolean).join(', ') || 'grupo';
+  }
+  const personName = (id) => {
+    const p = app.people[id];
+    return (p && (p.n || p.u)) || 'Alguém';
+  };
+  // Foto redonda da pessoa (ou a inicial, sem foto).
+  function avatar(id) {
+    const p = app.people[id] || {};
+    const el = h('span', { class: 'iba-av', title: personName(id) }, personName(id).slice(0, 1).toUpperCase());
+    if (p.pic) {
+      const img = h('img', { src: p.pic, alt: '' });
+      img.addEventListener('error', () => img.remove());
+      el.append(img);
+    }
+    return el;
   }
 
   /* =====================================================================
@@ -454,14 +498,26 @@
 
   // Monta os itens (compartilhamentos dela + o que vier grudado) a partir das mensagens carregadas.
   function buildItems(t) {
-    const { src, nodes, me } = t;
+    const { src, nodes, me, group } = t;
     const items = [];
+    // último item aberto (que ainda recebe textos e áudios). Em grupo, um por pessoa: o texto de alguém
+    // não gruda no compartilhamento de outra pessoa
+    const opens = {};
     const byMsg = new Map();
     const replied = new Set();
     for (const m of nodes) if (me && String(m.sender_fbid) === me && m.replied_to_message_id) replied.add(m.replied_to_message_id);
 
-    let open = null;
+    const others = new Set(); // comentários de outra pessoa num item: responder ou reagir a eles não trata o item
+    const closeAll = () => Object.keys(opens).forEach((k) => delete opens[k]);
     for (const m of nodes) {
+      const by = group ? String(m.sender_fbid) : '';
+      const create = (id, ts, cl) => {
+        const it = newItem(id, ts, cl);
+        if (by) it.by = by;
+        items.push(it);
+        opens[by] = it;
+        return it;
+      };
       const id = msgIdOf(m);
       const ts = +m.timestamp_ms;
       if (!id || !ts) continue;
@@ -469,39 +525,39 @@
       if (cl.kind === 'system') continue;
       const mine = me && String(m.sender_fbid) === me;
       // resposta minha a uma mensagem de um item: guarda o texto no item (aparece no cartão com ↩)
-      const repliedItem = mine && m.replied_to_message_id && byMsg.get(m.replied_to_message_id);
+      const repliedItem = mine && m.replied_to_message_id && !others.has(m.replied_to_message_id) && byMsg.get(m.replied_to_message_id);
       if (repliedItem) {
         repliedItem.replies.push(cl.kind === 'texto' || cl.text ? String(cl.text || '').slice(0, 200) : '');
-        open = null;
+        closeAll();
         continue;
       }
       if (mine && !TEST_MINE) {
-        open = null; // mensagem minha no meio fecha o grupo
+        closeAll(); // mensagem minha no meio: os textos seguintes já não são sobre o item
         continue;
       }
       let item;
-      if (!TYPES[cl.kind].attach) {
-        item = newItem(id, ts, cl);
-        items.push(item);
-        open = item;
-      } else {
+      const open = opens[by];
+      if (!TYPES[cl.kind].attach) item = create(id, ts, cl);
+      else {
         let target = null;
         const rt = m.replied_to_message_id && byMsg.get(m.replied_to_message_id);
         if (rt) {
           if (!TYPES[rt.type].attach) target = rt; // resposta dela a um compartilhamento dela
         } else if (!m.replied_to_message_id && open && ts - open.lastTs <= CONFIG.GROUP_WINDOW_MS) target = open;
         if (target) {
-          target.att.push([cl.kind, String(cl.text || '').slice(0, 200)]);
+          const a = [cl.kind, String(cl.text || '').slice(0, 200)];
+          if (by && by !== target.by) a.push(by); // resposta de outra pessoa do grupo ao item
+          target.att.push(a);
           target.mids.push(id);
           if (target === open) open.lastTs = ts;
           item = target;
-        } else {
-          item = newItem(id, ts, cl);
-          items.push(item);
-          open = item;
-        }
+        } else item = create(id, ts, cl);
       }
       byMsg.set(id, item);
+      if (by && by !== item.by) {
+        others.add(id);
+        continue;
+      }
       const r = me ? myReaction(src, m, me) : '';
       if (r && id === item.id) item.react = r; // reação minha na mensagem principal (a barra de reações age nela)
       if (r) item.handled = `Você reagiu ${r}`;
@@ -557,7 +613,9 @@
     items: new Map(),
     sorted: [],
     msgToItem: new Map(),
-    partnerName: '',
+    partnerName: '', // nome da outra pessoa ou, em grupo, do grupo
+    isGroup: false,
+    people: {}, // grupo: id → {n, u, pic} (ver readGroup)
     view: 'hidden', // hidden | pill | setup | preview | main
     previewItem: null,
     previewNote: '',
@@ -840,7 +898,7 @@
       const cover = coverOf();
       if (!cover || cover.from > x.startTs) return `${plural(Object.values(manual).filter((v) => v === 'd').length, 'item marcado', 'itens marcados')} à mão`;
       const s = normalizeState({ settings: x.settings }).settings;
-      const items = app.sorted.filter((it) => it.ts >= x.startTs && s.types[it.type] && !(s.hideExpired && it.type === 'story' && it.unav));
+      const items = app.sorted.filter((it) => it.ts >= x.startTs && s.types[it.type] && !(s.hideExpired && it.type === 'story' && it.unav) && !personOff(s, it));
       const done = items.filter((it) => manual[it.id] === 'd' || (manual[it.id] !== 'p' && s.autoDone && it.handled)).length;
       return `${done} de ${items.length} feitos`;
     };
@@ -1121,8 +1179,10 @@
     const s = app.st.settings;
     if (!s.types[it.type]) return false;
     if (s.hideExpired && it.type === 'story' && it.unav) return false;
-    return true;
+    return !personOff(s, it);
   }
+  // Grupo: pessoa desligada no filtro (settings.peopleOff: id → true).
+  const personOff = (s, it) => !!(it.by && s.peopleOff && s.peopleOff[it.by]);
   function queue() {
     if (!app.st || app.st.startTs == null) return [];
     return app.sorted.filter((it) => it.ts >= app.st.startTs && eligible(it));
@@ -1863,7 +1923,8 @@
       }
       thumb = best ? best.src : '';
     }
-    return { mine, name: app.partnerName || 'a mensagem', label, thumb };
+    const name = app.isGroup && m ? personName(String(m.sender_fbid)) : app.partnerName;
+    return { mine, name: name || 'a mensagem', label, thumb };
   }
   // Seção da caixa de mensagem: o primeiro ancestral da caixa com a largura toda da conversa.
   // A barra entra logo antes dela (o mesmo lugar da barra nativa).
@@ -3729,6 +3790,7 @@
         'div',
         { class: 'iba-pbar-info' },
         T ? `${T.icon} ${i + 1} de ${q.length}` : '📥',
+        it && it.by ? avatar(it.by) : '',
         who ? h('span', { class: 'iba-pbar-who' }, who) : '',
         testBadge(),
         h('button', { class: 'iba-ib iba-pbar-min', title: onPost ? 'Recolher' : 'Recolher (pra ver o vídeo inteiro)', onclick: toggle }, '–')
@@ -3893,7 +3955,7 @@
     await loadHistory(ts - 1, 'Carregando histórico');
     const it = app.sorted.find((x) => x.ts >= ts && eligible(x));
     if (!it) {
-      setStatus('Nenhum item da outra pessoa a partir dessa data.', null, 4000);
+      setStatus('Nenhum item recebido a partir dessa data.', null, 4000);
       return;
     }
     showPreview(it, `Primeiro item a partir de ${fmtDay.format(ts)}.`);
@@ -3970,7 +4032,7 @@
     if (!it && rec) it = app.sorted.find((x) => x.ts >= +rec.timestamp_ms && eligible(x));
     stopPicking();
     if (!it) {
-      setStatus('Nenhum item da outra pessoa a partir dessa mensagem.', null, 4000);
+      setStatus('Nenhum item recebido a partir dessa mensagem.', null, 4000);
       return;
     }
     showPreview(it, 'Mensagem escolhida por clique.');
@@ -4031,6 +4093,13 @@
    * ===================================================================== */
   function refreshFrom(t) {
     if (!t || !t.nodes.length) return false;
+    if (t.group && app.sorted.some((x) => !x.by)) {
+      // fila de grupo lida antes de o script separar as pessoas: relê (o que foi marcado não se perde)
+      app.items = new Map();
+      app.sorted = [];
+      app.msgToItem = new Map();
+      storage.del('cover:' + app.pathId);
+    }
     const changed = mergeIndex(buildItems(t), t);
     if (changed) saveItems();
     noteCover(t);
@@ -4071,6 +4140,8 @@
     app.pathId = pathId;
     app.threadFbid = threadFbid;
     app.partnerName = '';
+    app.isGroup = false;
+    app.people = storage.get('people:' + pathId, {});
     app.sc = null;
     app.located = null;
     app.coverGap = false;
@@ -4506,6 +4577,12 @@
 .iba-input{background:#2a2a2d;border:1px solid #48484b;color:#fff;border-radius:9px;padding:7px 8px;flex:1;color-scheme:dark;font:inherit}
 .iba-h{font-weight:700;font-size:14px;margin-bottom:4px}
 .iba-p{font-size:12px;color:#a8a8a8;margin:0 0 10px}
+/* grupos: foto e nome de quem mandou */
+.iba-av{position:relative;display:inline-flex;flex:none;align-items:center;justify-content:center;width:18px;height:18px;border-radius:50%;overflow:hidden;background:#5b5bd6;color:#fff;font-size:10px;font-weight:700;line-height:1}
+.iba-av img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.iba-by{display:flex;align-items:center;gap:6px;margin-top:4px;font-size:12.5px;color:#c7c7c7}
+.iba-by b{color:#f5f5f5}
+.iba-chip-p{display:inline-flex;align-items:center;gap:5px;padding-left:4px}
 .iba-link{color:#4cb5f9}
 .iba-import{display:flex;align-items:center;gap:10px;background:#2a2a2d;border-radius:10px;padding:8px 8px 8px 12px;margin:14px 0 4px;font-size:12.5px;line-height:1.35;color:#ddd;min-height:32px}
 .iba-import>span:not(.iba-mini-spin){flex:1}
@@ -5090,10 +5167,12 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     const pos = q ? q.indexOf(it) : -1;
     const card = h('div', { class: 'iba-card' + (done && !extraClass ? ' done' : '') + (extraClass ? ' ' + extraClass : '') });
     card.append(itemTitle(it));
+    if (it.by) card.append(h('div', { class: 'iba-by' }, avatar(it.by), h('span', null, 'de ', h('b', null, personName(it.by)))));
     card.append(h('div', { class: 'iba-meta' }, cap(fmtFull.format(it.ts)), pos >= 0 ? ` · item ${pos + 1} de ${q.length}` : ''));
     if (it.text) card.append(h('div', { class: 'iba-att' }, `“${trunc(it.text, 110)}”`));
     const shown = it.att.slice(0, 3);
-    for (const [k, t] of shown) card.append(h('div', { class: 'iba-att' }, k === 'audio' ? '🎤 Áudio junto' : `💬 “${trunc(t, 110)}”`));
+    // (by: em grupo, comentário de outra pessoa no item)
+    for (const [k, t, by] of shown) card.append(h('div', { class: 'iba-att' }, k === 'audio' ? `🎤 Áudio ${by ? 'de ' + personName(by) : 'junto'}` : `💬 ${by ? personName(by) + ': ' : ''}“${trunc(t, 110)}”`));
     if (it.att.length > shown.length) card.append(h('div', { class: 'iba-att' }, `+ ${it.att.length - shown.length} mensagem(ns) junto`));
     // minhas respostas, com o ícone de resposta
     const replies = it.replies || [];
@@ -5197,7 +5276,8 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     const tip = [
       `${T.label}${it.author ? ' · ' + who : ''} — ${cap(fmtFull.format(it.ts))}`,
       it.text ? `“${it.text}”` : '',
-      ...it.att.map(([k, t]) => (k === 'audio' ? '🎤 Áudio' : `💬 “${t}”`)),
+      it.by ? `de ${personName(it.by)}` : '',
+      ...it.att.map(([k, t, by]) => (by ? personName(by) + ': ' : '') + (k === 'audio' ? '🎤 Áudio' : `💬 “${t}”`)),
       it.handled,
       it.unav ? it.note || 'Indisponível' : '',
       'Clique para ir até o item',
@@ -5229,6 +5309,7 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
       ),
       h('span', { class: 'iba-li-ico' }, it.unav ? '⚠️' : T.icon),
       h('span', { class: 'iba-li-time' }, fmtTime.format(it.ts)),
+      it.by ? avatar(it.by) : '',
       h('span', { class: 'iba-li-who' }, who),
       extras.length ? h('span', { class: 'iba-li-extra' }, extras.join(' ')) : '',
       h('span', { class: 'iba-li-num' }, `#${i + 1}`)
@@ -5372,19 +5453,65 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
         body.append(h('div', { class: 'iba-warn' }, `Há ${q.filter((x) => !isDone(x) && x.ts < cur.ts).length} pendente(s) antes deste. `, h('a', { onclick: actFirstPending }, 'Ir ao primeiro')));
     }
 
+    // Contagem por tipo ou por pessoa: mesmas regras da fila (início e stories expirados ocultos), só que
+    // sem o próprio filtro, pra que o total dos ligados some exatamente o total do topo.
+    const countBy = (keyOf, keep) => {
+      const counts = {};
+      for (const it of app.sorted) {
+        if (app.st.startTs != null && it.ts < app.st.startTs) continue;
+        if (app.st.settings.hideExpired && it.type === 'story' && it.unav) continue;
+        if (!keep(it)) continue;
+        const c = (counts[keyOf(it)] = counts[keyOf(it)] || { n: 0, p: 0 });
+        c.n++;
+        if (!isDone(it)) c.p++;
+      }
+      return counts;
+    };
+    const chipCount = (c) => (unread ? '' : h('small', reading ? { class: 'iba-partial' } : null, `${c.p}/${c.n}${reading ? '…' : ''}`));
+    if (app.isGroup)
+      body.append(
+        section('people', 'Filtro por pessoa  ·  restantes/total', () => {
+          const chips = h('div', { class: 'iba-chips' });
+          const counts = countBy(
+            (it) => it.by,
+            (it) => app.st.settings.types[it.type]
+          );
+          const ids = [...new Set([...Object.keys(app.people), ...Object.keys(counts)])].sort((a, b) => (counts[b] || { n: 0 }).n - (counts[a] || { n: 0 }).n);
+          for (const id of ids) {
+            const off = app.st.settings.peopleOff || {};
+            const c = counts[id] || { n: 0, p: 0 };
+            chips.append(
+              h(
+                'button',
+                {
+                  class: 'iba-chip iba-chip-p' + (off[id] ? '' : ' on'),
+                  title: `${c.p} restantes de ${c.n} no total`,
+                  onclick: () => {
+                    const next = { ...off };
+                    if (next[id]) delete next[id];
+                    else next[id] = true;
+                    app.st.settings.peopleOff = next;
+                    saveState();
+                    render();
+                    ensureHighlight();
+                  },
+                },
+                avatar(id),
+                `${personName(id)} `,
+                chipCount(c)
+              )
+            );
+          }
+          return chips;
+        })
+      );
     body.append(
       section('filters', 'Filtros por tipo  ·  restantes/total', () => {
         const chips = h('div', { class: 'iba-chips' });
-        // mesmas regras da fila (início e stories expirados ocultos), só que sem o filtro de tipo,
-        // pra que o total dos tipos ligados some exatamente o total do topo
-        const counts = {};
-        for (const it of app.sorted) {
-          if (app.st.startTs != null && it.ts < app.st.startTs) continue;
-          if (app.st.settings.hideExpired && it.type === 'story' && it.unav) continue;
-          const c = (counts[it.type] = counts[it.type] || { n: 0, p: 0 });
-          c.n++;
-          if (!isDone(it)) c.p++;
-        }
+        const counts = countBy(
+          (it) => it.type,
+          (it) => !personOff(app.st.settings, it)
+        );
         for (const [k, T] of Object.entries(TYPES)) {
           const on = !!app.st.settings.types[k];
           const c = counts[k] || { n: 0, p: 0 };
@@ -5402,7 +5529,7 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
                 },
               },
               `${T.icon} ${T.plural} `,
-              unread ? '' : h('small', reading ? { class: 'iba-partial' } : null, `${c.p}/${c.n}${reading ? '…' : ''}`)
+              chipCount(c)
             )
           );
         }
@@ -5582,7 +5709,7 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     const input = h('textarea', {
       class: 'iba-input iba-reply',
       rows: '1',
-      placeholder: `Responder${app.partnerName ? ' pra ' + app.partnerName : ''} na DM… (Enter envia · Shift+Enter quebra linha)`,
+      placeholder: `Responder${it && it.by ? ' pra ' + personName(it.by) : app.partnerName ? ' pra ' + app.partnerName : ''} na DM… (Enter envia · Shift+Enter quebra linha)`,
       value: app.viewerDraft || '',
       disabled: busy || !it,
     });
@@ -5935,7 +6062,7 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
       const hd = a.querySelector('h1, h2, h3, [role="heading"]');
       if (hd && !inSnap(hd)) return normText(hd.textContent);
     }
-    return '';
+    return app.isGroup && app.pathId ? normText(app.partnerName) : ''; // em grupo, o topo não tem o link do perfil
   }
   // Outra conversa na lista da esquerda (lá elas são botões, não links). Devolve {el, name} ou null.
   function otherThreadRow(target) {
