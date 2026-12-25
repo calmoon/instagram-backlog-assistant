@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram DM Backlog Assistant
 // @namespace    ig-backlog-assistant
-// @version      2.5.0
+// @version      2.5.1
 // @description  Fila dos compartilhamentos recebidos numa DM, do mais antigo pro mais novo, com pulo instantâneo, destaque, progresso salvo e resposta rápida pelo visualizador. Só age no Instagram quando você aciona um botão ou atalho do painel.
 // @homepageURL  https://github.com/calmoon/instagram-backlog-assistant
 // @supportURL   https://github.com/calmoon/instagram-backlog-assistant/issues
@@ -4492,9 +4492,6 @@
 .iba-pill{background:#1c1c1e;border:1px solid #3a3a3c;border-radius:22px;padding:9px 15px;cursor:pointer;font-weight:700;box-shadow:0 6px 20px rgba(0,0,0,.45);display:flex;gap:8px;align-items:center;color:#f5f5f5}
 .iba-pill:hover{background:#28282b}
 .iba-pill small{color:#a8a8a8;font-weight:500}
-.iba-pill.iba-resume{background:#0095f6;border-color:#0095f6;color:#fff}
-.iba-pill.iba-resume:hover{background:#1aa1ff}
-.iba-pill.iba-resume small{color:rgba(255,255,255,.85)}
 .iba-pct{font-variant-numeric:tabular-nums;min-width:2.6em;text-align:right}
 /* pílula "começar" ainda não clicada: borda em gradiente girando, onda que se espalha e o 📥 dando um pulinho */
 .iba-start-ic{display:inline-block;margin-right:-3px}
@@ -4680,7 +4677,8 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     const t = e.target;
     return !!(t && t.closest && t.closest(SEL.composer) && outsideDialog(t) && !t.closest('#iba-root'));
   };
-  document.addEventListener('focusin', (e) => typingIn(e) && document.getElementById('iba-root')?.classList.add('iba-typing'), true);
+  // (o foco pode já ter sido tirado por dropComposerFocus, no mesmo evento: aí não conta como digitando)
+  document.addEventListener('focusin', (e) => typingIn(e) && e.target.contains(document.activeElement) && document.getElementById('iba-root')?.classList.add('iba-typing'), true);
   document.addEventListener('focusout', (e) => typingIn(e) && document.getElementById('iba-root')?.classList.remove('iba-typing'), true);
   // Pílula que mudou de lugar (ex.: da barra da conversa pro cabeçalho do player e de volta):
   // a cópia antiga esmaece onde estava e a nova aparece esmaecendo no lugar novo.
@@ -5328,7 +5326,10 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     if (waiting || (app.resuming && !reading)) {
       // antes de chegar ao item, só o botão de retomar; o cartão mostra onde ele vai parar
       const next = q.find((x) => !isDone(x));
-      if (!unread && !reading) {
+      if (unread) {
+        // o próximo da fila ainda não é conhecido, mas os recentes já dá pra usar
+        if (q.length) body.append(h('p', { class: 'iba-p' }, 'Só os itens recentes, por enquanto:'), listView(q, null));
+      } else if (!reading) {
         if (app.prefs.list) body.append(listView(q, next));
         else if (next) body.append(itemCard(next, q));
       }
@@ -5810,35 +5811,22 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
       const q = queue();
       const done = q.filter(isDone).length;
       const reading = queuePartial() && app.loading;
-      if (waitingResume()) {
-        // antes de retomar, a pílula é o próprio botão
-        root.append(
-          h(
-            'button',
-            { class: 'iba-pill iba-resume', title: 'Retomar de onde parou (H abre o painel)', onclick: () => resume() },
-            h('span', null, '▶'),
-            h('span', null, 'Retomar'),
-            h('small', null, queueUnread() ? 'fila ainda não lida' : `${q.length - done} restantes`),
-            testBadge()
-          )
-        );
-        applyPos(root);
-        return;
-      }
+      // (a pílula só abre o painel, sem mexer na conversa; o botão de retomar fica dentro dele)
       if (app.loading) {
         app.pillPct = h('span', { class: 'iba-pct' }, pctText());
         root.append(h('button', { class: 'iba-pill', title: 'Carregando a conversa. Abrir painel (H)', onclick: toggleCollapse }, miniSpin(), app.pillPct, h('small', null, reading ? 'lendo a fila' : 'retomando'), testBadge()));
         applyPos(root);
         return;
       }
+      const unread = waitingResume() && queueUnread(); // sem contagem: seria só das mensagens recentes
       root.append(
         h(
           'button',
           { class: 'iba-pill', title: 'Abrir painel (H)', onclick: toggleCollapse },
           // (cada parte num elemento: textos soltos vizinhos viram um só no flex, e o espaço entre eles some)
           h('span', null, '📥'),
-          h('span', null, `${done}/${q.length}`),
-          h('small', null, `${q.length - done} restantes`),
+          h('span', null, unread ? 'Backlog' : `${done}/${q.length}`),
+          h('small', null, unread ? 'fila não lida' : `${q.length - done} restantes`),
           testBadge()
         )
       );
