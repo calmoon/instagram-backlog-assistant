@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram DM Backlog Assistant
 // @namespace    ig-backlog-assistant
-// @version      2.6.0
+// @version      2.6.1
 // @description  Fila dos compartilhamentos recebidos numa DM, do mais antigo pro mais novo, com pulo instantâneo, destaque, progresso salvo e resposta rápida pelo visualizador. Só age no Instagram quando você aciona um botão ou atalho do painel.
 // @homepageURL  https://github.com/calmoon/instagram-backlog-assistant
 // @supportURL   https://github.com/calmoon/instagram-backlog-assistant/issues
@@ -36,7 +36,9 @@
    * ===================================================================== */
   const CONFIG = {
     DEFAULT_START_DATE: '', // data sugerida no primeiro uso (AAAA-MM-DD); vazio = 30 dias atrás
-    GROUP_WINDOW_MS: 5 * 60 * 1000, // texto/áudio dela até 5 min depois de um item entra junto com ele
+    // texto/áudio dela até 1 min depois de um item (ou do texto anterior dele) entra junto com ele. Medido em
+    // conversas reais: quase todos chegam em segundos, o mais lento sobre o item levou 39 s, e aos 88 s já era outro assunto
+    GROUP_WINDOW_MS: 60 * 1000,
     HISTORY_STEP_MS: 700, // intervalo entre "rolar pro topo" ao carregar histórico
     HISTORY_STALL_TRIES: 14, // tentativas sem carregar nada antes de desistir (~10 s)
     TICK_MS: 1000, // varredura periódica (novas mensagens, troca de conversa)
@@ -497,6 +499,7 @@
   }
 
   // Monta os itens (compartilhamentos dela + o que vier grudado) a partir das mensagens carregadas.
+  const ITEM_RULE = 2; // aumentar quando mudar como buildItems separa os itens (as filas salvas são relidas)
   function buildItems(t) {
     const { src, nodes, me, group } = t;
     const items = [];
@@ -4093,12 +4096,14 @@
    * ===================================================================== */
   function refreshFrom(t) {
     if (!t || !t.nodes.length) return false;
-    if (t.group && app.sorted.some((x) => !x.by)) {
-      // fila de grupo lida antes de o script separar as pessoas: relê (o que foi marcado não se perde)
+    if (storage.get('itemRule:' + app.pathId, 0) !== ITEM_RULE) {
+      // fila lida com uma regra antiga de separar pessoas e textos: relê (o que foi marcado não se perde)
       app.items = new Map();
       app.sorted = [];
       app.msgToItem = new Map();
+      storage.del('items:' + app.pathId);
       storage.del('cover:' + app.pathId);
+      storage.set('itemRule:' + app.pathId, ITEM_RULE);
     }
     const changed = mergeIndex(buildItems(t), t);
     if (changed) saveItems();
