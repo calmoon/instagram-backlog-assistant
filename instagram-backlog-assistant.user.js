@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram DM Backlog Assistant
 // @namespace    ig-backlog-assistant
-// @version      2.4.15
+// @version      2.5.0
 // @description  Fila dos compartilhamentos recebidos numa DM, do mais antigo pro mais novo, com pulo instantâneo, destaque, progresso salvo e resposta rápida pelo visualizador. Só age no Instagram quando você aciona um botão ou atalho do painel.
 // @homepageURL  https://github.com/calmoon/instagram-backlog-assistant
 // @supportURL   https://github.com/calmoon/instagram-backlog-assistant/issues
@@ -218,7 +218,7 @@
         types: Object.fromEntries(Object.entries(TYPES).map(([k, t]) => [k, t.def])),
         autoDone: true,
         hideExpired: true,
-        holdOnSend: true, // depois de enviar mensagem com o item na tela, volta pro item
+        holdOnSend: true, // enviar mensagem comum (sem responder ninguém) não leva a conversa pro fim
         autoAdvance: false, // no visualizador (e no player do celular): depois de reagir/responder, marca feito e vai pro próximo
         autoAdvanceDm: true, // na conversa: depois de reagir/responder ao item atual, marca feito e vai pro próximo
       },
@@ -586,6 +586,9 @@
     busyLabel: null,
     fastTimer: 0,
     jumpToken: 0,
+    awaiting: false, // conversa aberta com fila: esperando o "Retomar de onde parou"
+    resuming: false, // retomando: carregando o histórico até o item
+    resumeId: 0, // muda a cada retomada ou pulo pedido (uma retomada em andamento para se mudar)
     userScrolledAt: 0,
     sc: null,
     prefs: storage.get('prefs', { pos: null, collapsed: false, open: { filters: false, options: false } }),
@@ -898,8 +901,11 @@
     storage.set('state:' + id, app.st);
     stSnap = snapOf(app.st);
     if (!wasConfirmed && app.st.startConfirmed && (app.view === 'pill' || app.view === 'setup')) {
+      // na tela de configurar (token recém-colado): lê a fila já. Só aberta: espera o botão de retomar
+      const fromSetup = app.view === 'setup';
       app.view = 'main';
-      resume(); // antes de desenhar: o painel já nasce em "Lendo a fila…"
+      if (fromSetup) resume(); // antes de desenhar: o painel já nasce em "Lendo a fila…"
+      else app.awaiting = true;
       render();
       return;
     }
@@ -907,7 +913,7 @@
     render();
     ensureHighlight();
     // o início da fila mudou em outro aparelho: lê o que faltar e vai pro primeiro pendente dela
-    if (app.view === 'main' && startKey(app.st) !== wasStart) resume();
+    if (app.view === 'main' && !app.awaiting && startKey(app.st) !== wasStart) resume();
   }
   async function runSync() {
     if (!sync.token || !gmApi.xhr) return;
@@ -1154,7 +1160,42 @@
     sc.dispatchEvent(new Event('scroll'));
   }
 
-  // Rola pro topo até carregar mensagens anteriores a `untilTs` (ou até `stopWhen()` ser verdadeiro).
+  // Pede a página anterior (20 mensagens, o máximo que o servidor entrega) com a mesma consulta que o
+  // Instagram faz ao rolar. As mensagens entram na lista da conversa sem rolar nada. false = indisponível
+  // ou falhou.
+  function fetchOlder() {
+    const R = igRequire('relay-runtime');
+    const query = igRequire('IGDMessageListOffMsysQuery.graphql');
+    const env = relayEnv();
+    const src = relaySource();
+    const th = src && app.threadFbid && src.get(RELAY.threadPrefix + app.threadFbid);
+    const key = th && Object.keys(th).find((k) => k.startsWith(RELAY.messagesConnectionPrefix));
+    const conn = key && deref(src, th, key);
+    const pi = conn && deref(src, conn, 'page_info');
+    if (!R || typeof R.fetchQuery !== 'function' || !query || !env || !pi || !pi.end_cursor) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(false), 8000);
+      const end = (ok) => {
+        clearTimeout(timer);
+        resolve(ok);
+      };
+      try {
+        R.fetchQuery(env, query, {
+          id: app.threadFbid,
+          after: pi.end_cursor,
+          before: null,
+          first: 20,
+          last: null,
+          newer_than_message_id: null,
+          older_than_message_id: null,
+        }).subscribe({ error: () => end(false), complete: () => end(true) });
+      } catch (e) {
+        end(false);
+      }
+    });
+  }
+  // Carrega mensagens anteriores a `untilTs` (ou até `stopWhen()` ser verdadeiro): pela consulta direta
+  // ou, se ela não trouxer nada, rolando pro topo até o Instagram carregar.
   async function loadHistory(untilTs, label, stopWhen) {
     if (app.loading) return app.loading;
     app.cancelLoad = false;
@@ -1179,6 +1220,14 @@
           stall = 0;
           lastN = t.nodes.length;
         }
+        const span = Math.max(1, Date.now() - untilTs);
+        const pct = isFinite(t.oldestTs) ? Math.min(0.99, (Date.now() - t.oldestTs) / span) : 0;
+        setStatus(`${label}… ${isFinite(t.oldestTs) ? fmtDay.format(t.oldestTs) : ''} · ${t.nodes.length} mensagens`, stopWhen ? null : pct);
+        if (!stall && (await fetchOlder())) {
+          await sleep(20);
+          continue;
+        }
+        if (app.cancelLoad) break;
         const sc = scroller();
         if (!sc) break;
         if (stall && stall % 4 === 0) {
@@ -1187,9 +1236,6 @@
           await sleep(150);
         }
         scrollToOldest(sc);
-        const span = Math.max(1, Date.now() - untilTs);
-        const pct = isFinite(t.oldestTs) ? Math.min(0.99, (Date.now() - t.oldestTs) / span) : 0;
-        setStatus(`${label}… ${isFinite(t.oldestTs) ? fmtDay.format(t.oldestTs) : ''} · ${t.nodes.length} mensagens`, stopWhen ? null : pct);
         await sleep(CONFIG.HISTORY_STEP_MS);
       }
     })();
@@ -1286,6 +1332,12 @@
   // track = false: não mexe no aviso "não encontrei o item atual" (pulo até mensagem avulsa).
   async function jumpTo(item, flash = true, track = true) {
     if (!item) return false;
+    if (track) {
+      // pulo pedido (item da lista, visualizador…): vale como ter retomado
+      app.awaiting = false;
+      app.resuming = false;
+      app.resumeId++;
+    }
     const token = ++app.jumpToken;
     const finish = (ok) => {
       if (track) app.located = ok;
@@ -1295,9 +1347,11 @@
     let t = readThread();
     if (!t) return false;
     let idx = t.index.get(item.id);
-    if (idx == null && t.hasMore && item.ts < t.oldestTs + 1000) {
+    // (2ª volta: já havia uma leitura em andamento, até um item mais novo que este)
+    for (let k = 0; k < 2 && idx == null && t && t.hasMore && item.ts < t.oldestTs + 1000; k++) {
       await loadHistory(item.ts - 1, 'Carregando até o item');
       if (token !== app.jumpToken) return false;
+      if (app.cancelLoad) k = 2;
       t = readThread();
       idx = t && t.index.get(item.id);
     }
@@ -1348,7 +1402,7 @@
     let done = false; // item atual marcado como feito: destaque verde em vez de amarelo
     if (app.view === 'preview' && app.previewItem) {
       app.previewItem.mids.forEach((m) => want.set(m, 'start'));
-    } else if (app.view === 'main' && app.st && app.st.startConfirmed) {
+    } else if (app.view === 'main' && app.st && app.st.startConfirmed && !app.awaiting && !app.resuming) {
       const cur = currentItem();
       if (cur) {
         cur.mids.forEach((m, i) => want.set(m, i === 0 ? 'current' : 'attached'));
@@ -1434,6 +1488,7 @@
   // Feito: marca como feito e vai pro próximo pendente (no fim da fila, volta aos que foram pulados).
   // No visualizador, com texto no campo de resposta, envia a resposta antes (e só avança se enviou).
   async function actDone() {
+    if (resumeFirst()) return;
     const q = queue();
     const cur = actingItem(q);
     if (!cur) return;
@@ -1456,6 +1511,7 @@
     else refreshCurrent();
   }
   function actNext() {
+    if (resumeFirst()) return;
     const q = queue();
     const cur = actingItem(q);
     if (!cur) return;
@@ -1464,6 +1520,7 @@
     else setStatus('Não há pendentes depois deste.', null, 3000);
   }
   function actPrev() {
+    if (resumeFirst()) return;
     const q = queue();
     const i = q.indexOf(actingItem(q));
     if (i > 0) showItem(q[i - 1]);
@@ -1493,6 +1550,7 @@
     refreshCurrent();
   }
   function actCenter() {
+    if (resumeFirst()) return;
     jumpTo(currentItem());
   }
   function actFirstPending() {
@@ -1586,8 +1644,16 @@
   // têm a mesma altura total), então o pulo nem chega à tela. Depois, keepAnchor acerta o último
   // pixel a cada quadro, enquanto as mensagens renderizam e a barra "Respondendo a…" muda de altura.
   // anchor: {id, off}, a mensagem a manter e a distância dela ao topo da área da conversa.
+  let holdMo = null;
+  // Solta a conversa: o próximo pulo do Instagram acontece.
+  function releaseHold() {
+    if (holdMo) holdMo.disconnect();
+    holdMo = null;
+    app.jumpToken++; // encerra o keepAnchor em andamento
+  }
   function holdThroughJump(anchor) {
     const old = scroller();
+    if (holdMo) holdMo.disconnect();
     if (old) {
       const pos = { viewTop: viewTopOf(old), y: old.getBoundingClientRect().top };
       const mo = new MutationObserver(() => {
@@ -1598,6 +1664,7 @@
         if (sc && sc !== old) placeLikeOld(sc, pos);
       });
       mo.observe(document.body, { childList: true, subtree: true });
+      holdMo = mo;
       // em conversas longas o Instagram leva vários segundos pra montar a lista nova
       setTimeout(() => mo.disconnect(), 8000);
     }
@@ -1721,8 +1788,18 @@
   // fim e trava a página em conversas longas); a nossa barra não mexe em nada. Só no envio o script
   // ativa a resposta nativa, por baixo de um véu com indicador (sendOwnReply).
   // target: {id, ts} de qualquer mensagem (um item da fila também serve)
-  function replyWithoutJump(target, el) {
-    if (app.ownSending) return;
+  let leavingNative = false;
+  async function replyWithoutJump(target, el) {
+    if (app.ownSending || leavingNative) return;
+    if (realOnes(SEL.cancelReply).length) {
+      // o modo resposta do Instagram está aberto: sai dele antes, pra não ficarem os dois
+      leavingNative = true;
+      try {
+        await leaveNativeReply();
+      } finally {
+        leavingNative = false;
+      }
+    }
     el = el && el.isConnected ? el : null;
     if (!el) {
       const sc = scroller();
@@ -1733,6 +1810,41 @@
     const box = composerBox();
     if (box) box.focus({ preventScroll: true });
   }
+  // Fecha o modo resposta do Instagram com a conversa no lugar e sem perder o texto já escrito.
+  async function leaveNativeReply() {
+    const text = lineText((composerBox() || {}).innerText);
+    const sc = scroller();
+    const anchor = !remountGuard && sc && scrollAnchor(sc); // com a guarda armada, ela segura
+    if (anchor) holdThroughJump(anchor);
+    await cancelReplyMode();
+    // em conversas longas, a troca pode levar segundos
+    for (let i = 0; i < 80 && (realOnes(SEL.cancelReply).length || !composerBox()); i++) await sleep(100);
+    const box = composerBox();
+    if (text && box && !normText(box.innerText)) await restoreDraft(text);
+  }
+  // "Não pular para o fim da conversa depois de enviar mensagem" valendo nesta conversa.
+  const holdActive = () => !!(app.pathId && app.st && app.st.startConfirmed && app.st.settings.holdOnSend);
+  const nearEnd = (sc) => sc.scrollHeight - sc.clientHeight - viewTopOf(sc) < 80;
+  // Clique no Responder do próprio Instagram: fecha a nossa barra (o texto fica na caixa) e segura a
+  // conversa ao entrar no modo resposta. No X, idem (ver holdThroughJump). Só o envio pula pro fim, como
+  // no Instagram: quem quer enviar sem pular usa o Responder sem pular.
+  window.addEventListener(
+    'click',
+    (e) => {
+      if (!e.isTrusted || e.button !== 0 || !app.pathId || app.ownSending) return;
+      const b = e.target && e.target.closest && e.target.closest(SEL.replyBtn);
+      if (!b || !outsideDialog(b) || b.closest('#iba-root, [data-iba-reply]')) return;
+      if (app.ownReply) {
+        app.ownReply = null;
+        hideReplyBar();
+      }
+      const sc = scroller();
+      disarmRemountGuard(); // a guarda da nossa barra (foto, áudio…) seguraria também o envio
+      const anchor = sc && !nearEnd(sc) && scrollAnchor(sc);
+      if (anchor) holdThroughJump(anchor);
+    },
+    true
+  );
   // Textos da barra: nome de quem mandou, tipo/trecho da mensagem e miniatura da mídia.
   const PREVIEW_LABEL = { reel: 'Reel', post: 'Publicação', story: 'Story', foto: 'Foto', video: 'Vídeo', audio: 'Mensagem de voz', indisponivel: 'Mensagem indisponível', outro: 'Anexo' };
   function replyPreview(target, el) {
@@ -2230,6 +2342,7 @@
     clearTimeout(g.expire);
   }
   async function actReply() {
+    if (resumeFirst()) return;
     const cur = currentItem();
     if (cur) await replyWithoutJump(cur);
   }
@@ -2331,15 +2444,16 @@
     return null;
   }
 
-  // Envio comum (Enter ou botão Enviar, sem a nossa barra de resposta): com "Voltar ao item depois de
-  // enviar" ligado e o item atual na tela, segura a conversa nele (sem pular pro fim e voltar).
+  // Envio comum (Enter ou botão Enviar, sem a nossa barra de resposta): com a opção de não pular ligada,
+  // segura a conversa no item atual, se ele está na tela, ou onde ela estiver (menos no fim dela).
   // O envio com a nossa barra aberta é tratado por sendOwnReply.
   function onUserSend() {
     if (!app.pathId || app.ownReply || app.ownSending || remountGuard) return;
-    if (!app.st || !app.st.startConfirmed || !app.st.settings.holdOnSend) return;
+    if (realOnes(SEL.cancelReply).length) return releaseHold(); // resposta do Instagram: pula pro fim, como nele
+    if (!holdActive()) return;
     const cur = currentItem();
     const sc = scroller();
-    const anchor = anchorOn(cur && sc && findRendered(sc, cur.id));
+    const anchor = anchorOn(cur && sc && findRendered(sc, cur.id)) || (sc && !nearEnd(sc) && scrollAnchor(sc));
     if (anchor) holdThroughJump(anchor);
   }
   window.addEventListener(
@@ -3331,6 +3445,7 @@
   const viewerReact = (emoji) => viewerAct('react', emoji);
   const viewerReply = (text) => (normText(text) ? viewerAct('reply', text) : false);
   async function actOpen() {
+    if (resumeFirst()) return;
     const cur = currentItem();
     if (cur && (await openViewer(cur)) === 'missing') setStatus(MISSING_MSG, null, 12000);
   }
@@ -3969,12 +4084,17 @@
     app.st = saved ? normalizeState(saved) : null;
     stSnap = app.st ? snapOf(app.st) : null;
     app.view = app.st && app.st.startConfirmed ? 'main' : 'pill';
+    // a conversa não sai do lugar sozinha: espera o "Retomar de onde parou" (menos na volta de um post)
+    app.awaiting = app.view === 'main' && !app.returnVisit;
+    app.resuming = false;
+    app.resumeId++;
     scheduleSync(300); // traz o que foi feito nesta conversa em outro aparelho
     refreshFrom(readThread());
     log('Conversa', pathId, '→ thread', threadFbid, '·', app.sorted.length, 'itens indexados');
     render();
-    if (app.view === 'main') resume();
-    else if (TEST_N) autoStartTest();
+    if (app.view === 'main') {
+      if (!app.awaiting) resume();
+    } else if (TEST_N) autoStartTest();
   }
 
   // Modo de teste: começa sozinho nos últimos TEST_N compartilhamentos, carregando só o necessário.
@@ -3998,8 +4118,39 @@
   // Ao abrir a conversa: carrega o histórico até o item atual e pula pra ele.
   // Abre sempre no primeiro item pendente da fila (não no último que estava selecionado);
   // com tudo feito, fica no item atual.
+  // Há o que retomar: a fila tem pendentes, ou ainda não foi toda lida neste aparelho.
+  const waitingResume = () => !!(app.awaiting && app.st && app.st.startConfirmed && (queuePartial() || queue().some((x) => !isDone(x))));
+  // Nunca lida até o início neste aparelho: nem as contagens nem o próximo item são confiáveis.
+  const queueUnread = () => queuePartial() && !app.coverGap;
+  // Ação sobre o item atual na conversa antes de retomar: retoma, em vez de agir num item fora da tela.
+  function resumeFirst() {
+    if (app.view !== 'main' || app.viewerActive || app.phonePlayer) return false;
+    if (app.resuming) return true;
+    if (!waitingResume()) return false;
+    resume();
+    return true;
+  }
   async function resume() {
-    if (!app.st || !app.st.startConfirmed) return;
+    if (!app.st || !app.st.startConfirmed || app.resuming) return;
+    const id = ++app.resumeId;
+    const pathId = app.pathId;
+    app.awaiting = false;
+    app.resuming = true;
+    try {
+      // desenha depois de começar: o painel já nasce no estado de carregamento
+      const work = resumeNow(() => app.pathId !== pathId || app.resumeId !== id || !app.st || !app.st.startConfirmed);
+      render();
+      await work;
+    } finally {
+      if (app.pathId === pathId) app.resuming = false;
+      render();
+    }
+  }
+  // changed: a conversa mudou, ou o usuário pediu outro item enquanto o histórico carregava.
+  async function resumeNow(changed) {
+    const canceled = () => {
+      app.awaiting = true; // leitura cancelada: o botão volta
+    };
     const firstPending = () => queue().find((x) => !isDone(x));
     const select = (it) => {
       if (it && app.st.currentId !== it.id) {
@@ -4016,14 +4167,14 @@
     const backTo = rv && !rv.target ? app.items.get(rv.itemId) : null;
     // antes de escolher o primeiro pendente, completa a leitura da fila neste aparelho
     if (!fromPost && !backTo) {
-      const pathId = app.pathId;
       if (app.loading) await app.loading;
-      if (app.pathId !== pathId || !app.st || !app.st.startConfirmed) return;
+      if (changed()) return;
       const t0 = readThread();
       const need = coverTarget();
       const loaded = !!(t0 && t0.hasMore && t0.oldestTs > need);
       if (loaded) await loadHistory(need, 'Lendo a fila neste aparelho');
-      if (app.pathId !== pathId || !app.st || !app.st.startConfirmed) return;
+      if (changed()) return;
+      if (loaded && app.cancelLoad) return canceled();
       // backlog em dia: a conversa fica no fim, sem pular pro último item
       if (!firstPending()) {
         const sc = loaded && scroller();
@@ -4038,7 +4189,12 @@
     let target = cur ? cur.ts : app.st.startTs;
     if (!app.sorted.length) target = app.st.startTs;
     const t = readThread();
-    if (t && t.hasMore && t.oldestTs > target) await loadHistory(target - 1, 'Retomando de onde você parou');
+    if (t && t.hasMore && t.oldestTs > target) {
+      await loadHistory(target - 1, 'Retomando de onde você parou');
+      if (changed()) return;
+      if (app.cancelLoad && !fromPost && !backTo) return canceled();
+    }
+    app.resuming = false;
     if (!fromPost && !backTo) select(firstPending()); // o histórico carregado pode ter atualizado o que já foi respondido
     render();
     if (backTo) {
@@ -4061,7 +4217,7 @@
   // pendente. O visualizador e o player do celular fazem isso por conta própria (viewerAct, checkPhonePlayer).
   let curWatch = null; // {id, handled} do item atual no ciclo anterior
   function checkCurrentHandled() {
-    if (!app.st || !app.st.startConfirmed || app.view !== 'main' || app.loading) return (curWatch = null);
+    if (!app.st || !app.st.startConfirmed || app.view !== 'main' || app.loading || app.awaiting || app.resuming) return (curWatch = null);
     const cur = currentItem();
     if (!cur) return (curWatch = null);
     const was = curWatch;
@@ -4336,6 +4492,10 @@
 .iba-pill{background:#1c1c1e;border:1px solid #3a3a3c;border-radius:22px;padding:9px 15px;cursor:pointer;font-weight:700;box-shadow:0 6px 20px rgba(0,0,0,.45);display:flex;gap:8px;align-items:center;color:#f5f5f5}
 .iba-pill:hover{background:#28282b}
 .iba-pill small{color:#a8a8a8;font-weight:500}
+.iba-pill.iba-resume{background:#0095f6;border-color:#0095f6;color:#fff}
+.iba-pill.iba-resume:hover{background:#1aa1ff}
+.iba-pill.iba-resume small{color:rgba(255,255,255,.85)}
+.iba-pct{font-variant-numeric:tabular-nums;min-width:2.6em;text-align:right}
 /* pílula "começar" ainda não clicada: borda em gradiente girando, onda que se espalha e o 📥 dando um pulinho */
 .iba-start-ic{display:inline-block;margin-right:-3px}
 @property --iba-a{syntax:'<angle>';inherits:false;initial-value:0deg}
@@ -4793,9 +4953,11 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     }
     paintStatus();
   }
+  const pctText = () => `${Math.round((app.statusPct || 0) * 100)}%`;
   function paintStatus() {
     // sem exigir que já esteja na página: os painéis chamam isto antes de serem montados, e a linha
     // nasceria vazia a cada redesenho (piscava durante a leitura da fila)
+    if (app.pillPct) app.pillPct.textContent = pctText();
     const el = app.statusEl;
     if (!el) return;
     el.textContent = '';
@@ -5138,8 +5300,11 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     const left = q.length - done;
     const partial = queuePartial();
     const reading = partial && !!app.loading;
+    const waiting = waitingResume();
+    const unread = waiting && queueUnread(); // sem contagens: seriam só das mensagens recentes
 
-    if (reading) {
+    if (unread) body.append(h('div', { class: 'iba-reading' }, 'Fila ainda não lida neste aparelho'));
+    else if (reading) {
       // contagens crescendo: esmaecidas e com "até agora", pra não parecerem as finais
       body.append(h('div', { class: 'iba-reading' }, miniSpin(), 'Lendo a fila…'));
       body.append(
@@ -5156,10 +5321,29 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
       );
       body.append(h('div', { class: 'iba-bar' }, h('i', { style: `width:${q.length ? (done / q.length) * 100 : 0}%` })));
       // leitura cancelada (Esc) ou interrompida
-      if (partial) body.append(h('div', { class: 'iba-warn' }, 'Contagem parcial: a fila não foi toda lida. ', h('a', { onclick: () => resume() }, 'Ler o resto')));
+      if (waiting && partial) body.append(h('div', { class: 'iba-warn' }, 'Há mensagens novas que ainda não entraram na conta.'));
+      else if (partial) body.append(h('div', { class: 'iba-warn' }, 'Contagem parcial: a fila não foi toda lida. ', h('a', { onclick: () => resume() }, 'Ler o resto')));
     }
 
-    if (reading) {
+    if (waiting || (app.resuming && !reading)) {
+      // antes de chegar ao item, só o botão de retomar; o cartão mostra onde ele vai parar
+      const next = q.find((x) => !isDone(x));
+      if (!unread && !reading) {
+        if (app.prefs.list) body.append(listView(q, next));
+        else if (next) body.append(itemCard(next, q));
+      }
+      body.append(
+        h(
+          'div',
+          { class: 'iba-row' },
+          h(
+            'button',
+            { class: 'iba-btn primary iba-resume', disabled: !waiting, title: unread ? 'Lê a fila desde o início e vai pro primeiro item pendente' : 'Carrega a conversa até o primeiro item pendente e vai pra ele', onclick: () => resume() },
+            waiting ? (unread ? '▶ Ler a fila e retomar' : '▶ Retomar de onde parou') : 'Carregando a conversa…'
+          )
+        )
+      );
+    } else if (reading) {
       // sem item nem botões: o atual ainda pode não ser o primeiro pendente de verdade
     } else if (!q.length) {
       body.append(h('div', { class: 'iba-empty' }, h('b', null, '📭'), 'Nenhum item na fila com os filtros atuais.'));
@@ -5217,7 +5401,7 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
                 },
               },
               `${T.icon} ${T.plural} `,
-              h('small', reading ? { class: 'iba-partial' } : null, `${c.p}/${c.n}${reading ? '…' : ''}`)
+              unread ? '' : h('small', reading ? { class: 'iba-partial' } : null, `${c.p}/${c.n}${reading ? '…' : ''}`)
             )
           );
         }
@@ -5246,7 +5430,7 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
           );
         box.append(opt('Contar como feitos os itens que você já respondeu ou reagiu', `${nHandled} itens desde o início`, 'autoDone'));
         box.append(opt('Ocultar stories expirados', 'Não dá pra assistir mesmo', 'hideExpired'));
-        box.append(opt('Voltar ao item depois de enviar mensagem', 'Quando o item atual estava na tela; o Instagram joga a conversa pro fim', 'holdOnSend'));
+        box.append(opt('Não pular para o fim da conversa depois de enviar mensagem', 'Vale pra mensagens comuns. Nas respostas, decide o botão: o Responder do Instagram pula; o de ponto amarelo, não', 'holdOnSend'));
         box.append(opt('Avançar sozinho na conversa', 'Depois de reagir ou responder ao item atual na conversa, marca como feito e vai pro próximo', 'autoAdvanceDm'));
         box.append(opt('Avançar sozinho no visualizador', 'Depois de reagir ou responder por lá, marca como feito e abre o próximo', 'autoAdvance'));
         box.append(
@@ -5492,6 +5676,8 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
       app.partnerName,
       queuePartial(),
       !!app.loading,
+      app.awaiting,
+      app.resuming,
     ]);
   }
 
@@ -5624,14 +5810,35 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
       const q = queue();
       const done = q.filter(isDone).length;
       const reading = queuePartial() && app.loading;
+      if (waitingResume()) {
+        // antes de retomar, a pílula é o próprio botão
+        root.append(
+          h(
+            'button',
+            { class: 'iba-pill iba-resume', title: 'Retomar de onde parou (H abre o painel)', onclick: () => resume() },
+            h('span', null, '▶'),
+            h('span', null, 'Retomar'),
+            h('small', null, queueUnread() ? 'fila ainda não lida' : `${q.length - done} restantes`),
+            testBadge()
+          )
+        );
+        applyPos(root);
+        return;
+      }
+      if (app.loading) {
+        app.pillPct = h('span', { class: 'iba-pct' }, pctText());
+        root.append(h('button', { class: 'iba-pill', title: 'Carregando a conversa. Abrir painel (H)', onclick: toggleCollapse }, miniSpin(), app.pillPct, h('small', null, reading ? 'lendo a fila' : 'retomando'), testBadge()));
+        applyPos(root);
+        return;
+      }
       root.append(
         h(
           'button',
           { class: 'iba-pill', title: 'Abrir painel (H)', onclick: toggleCollapse },
           // (cada parte num elemento: textos soltos vizinhos viram um só no flex, e o espaço entre eles some)
-          reading ? miniSpin() : h('span', null, '📥'),
-          h('span', reading ? { class: 'iba-partial' } : null, `${done}/${q.length}${reading ? '…' : ''}`),
-          h('small', null, reading ? 'lendo a fila' : `${q.length - done} restantes`),
+          h('span', null, '📥'),
+          h('span', null, `${done}/${q.length}`),
+          h('small', null, `${q.length - done} restantes`),
           testBadge()
         )
       );
@@ -5721,7 +5928,8 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
    * Passam direto: outras conversas/caixa de entrada, o visualizador de post/reel, nova aba, links externos.
    * ===================================================================== */
   // (só com item pendente: com o backlog em dia, não há o que perder ao sair)
-  const guardActive = () => !!(app.pathId && app.st && app.st.startConfirmed && queue().some((x) => !isDone(x)));
+  // (nem antes de retomar: o histórico ainda não foi carregado)
+  const guardActive = () => !!(app.pathId && app.st && app.st.startConfirmed && !app.awaiting && queue().some((x) => !isDone(x)));
   function leavesDirect(url) {
     let u;
     try {
