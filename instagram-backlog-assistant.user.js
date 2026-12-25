@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram DM Backlog Assistant
 // @namespace    ig-backlog-assistant
-// @version      2.4.14
+// @version      2.4.15
 // @description  Fila dos compartilhamentos recebidos numa DM, do mais antigo pro mais novo, com pulo instantâneo, destaque, progresso salvo e resposta rápida pelo visualizador. Só age no Instagram quando você aciona um botão ou atalho do painel.
 // @homepageURL  https://github.com/calmoon/instagram-backlog-assistant
 // @supportURL   https://github.com/calmoon/instagram-backlog-assistant/issues
@@ -1404,6 +1404,10 @@
     for (let j = i + 1; j < q.length; j++) if (!isDone(q[j])) return q[j];
     return null;
   }
+  // Próximo pendente depois de um item, mesmo que ele esteja fora da fila (oculto pelos filtros…): pela data.
+  function nextPendingFrom(item) {
+    return queue().find((x) => x.id !== item.id && x.ts >= item.ts && !isDone(x)) || null;
+  }
   // Leva a um item, onde quer que o usuário esteja: na conversa pula até ele; no visualizador, reabre nele.
   // Todas as ações abaixo servem aos dois painéis por meio desta função.
   function showItem(item) {
@@ -2596,9 +2600,11 @@
     else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     // Em conversas longas o modal leva segundos pra sumir depois do "voltar". Clicar na conversa antes
     // disso fecharia de novo, e o segundo "voltar" sairia da conversa: espera ele sumir de verdade.
+    // E espera a URL sair do post: com o "voltar" ainda pendente, o próximo post entraria no histórico
+    // depois deste, e o "voltar" atrasado cairia na página deste, fora da conversa.
     for (let i = 0; i < 100; i++) {
       await sleep(80);
-      if (!viewerDialog()) break;
+      if (!viewerDialog() && !SEL.viewerPath.test(location.pathname)) break;
     }
     app.viewerFlag = false;
     return !viewerDialog();
@@ -3235,7 +3241,12 @@
   // se "Avançar sozinho" estiver ligado (ou forceAdvance, usado pelo "Enviar + Feito ▶").
   async function viewerAct(kind, payload, opts = {}) {
     const it = viewerItem();
-    if (!it) return false;
+    if (!it || app.viewerBusy) return false;
+    // antes de tudo: o item aberto vira o atual da fila, e é dele que ela continua
+    if (app.st.currentId !== it.id) {
+      app.st.currentId = it.id;
+      saveState();
+    }
     const mode = kind === 'react' ? reactionMode(it, payload) : 'reply';
     // envio direto: o visualizador fica aberto (nada de fechar, mexer na conversa e reabrir)
     if (dryRun() || canDirect(kind)) {
@@ -3254,8 +3265,7 @@
           pushUndo(it.id);
           app.st.manual[it.id] = 'd';
         }
-        const q = queue();
-        target = nextPendingAfter(q, q.indexOf(it));
+        target = nextPendingFrom(it);
         if (!target) setStatus('🎉 Não há mais pendentes depois deste.', null, 5000);
       }
       if (target) await reopenOn(target);
@@ -3301,8 +3311,7 @@
         pushUndo(it.id);
         app.st.manual[it.id] = 'd';
       }
-      const q = queue();
-      const target = nextPendingAfter(q, q.indexOf(it));
+      const target = nextPendingFrom(it);
       if (target) {
         setStatus(`${dry}${what} · abrindo o próximo…`, null, 3000);
         await viewerGo(target);
@@ -3741,10 +3750,15 @@
   // Quando o visualizador abre (pelo script ou por clique do usuário), descobre qual item é.
   function onViewerOpened() {
     const m = location.pathname.match(SEL.viewerPath);
-    const byCode = m && app.sorted.find((x) => x.code && x.code === m[1]);
-    if (byCode) app.viewerItemId = byCode.id;
-    else if (!app.viewerFlag || !app.viewerItemId) app.viewerItemId = app.st && app.st.currentId;
-    // (aberto por clique, o item não vira o atual da fila: o painel do visualizador age nele)
+    const code = m && m[1];
+    const sameCode = (x) => !!(x && code && x.code === code);
+    const byScript = app.viewerFlag ? app.items.get(app.viewerItemId) : null;
+    // aberto por clique: a mensagem clicada diz o item até sem código na URL, ou com o mesmo post enviado
+    // mais de uma vez (em conversas longas, o visualizador pode levar segundos pra abrir)
+    const tap = !byScript && app.lastTap && Date.now() - app.lastTap.at < 15000 ? app.msgToItem.get(app.lastTap.id) : null;
+    const it = [byScript, tap].find(sameCode) || app.sorted.find(sameCode) || byScript || tap;
+    app.viewerItemId = it ? it.id : app.st && app.st.currentId;
+    // (aberto por clique, o item só vira o atual da fila ao responder ou reagir: ver viewerAct)
   }
 
   /* ---------- definição do início ---------- */
@@ -5952,6 +5966,28 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
     },
     true
   );
+  /* ---------- "voltar" que cai na página de um post (computador) ----------
+   * Ao fechar um post, o modal some antes de o "voltar" dele terminar. Se outro post abre nesse intervalo,
+   * o histórico fica conversa → A → B, o "voltar" cai em A e o Instagram troca a conversa pela página de A.
+   * O script espera a URL sair do post (closeViewer); aqui, o clique do usuário numa mídia da conversa
+   * nesse intervalo fica guardado e é refeito quando o "voltar" termina. */
+  let heldClick = null;
+  window.addEventListener(
+    'click',
+    (e) => {
+      if (isPhone() || !app.pathId || !backPendingAt || Date.now() - backPendingAt > 8000 || !SEL.viewerPath.test(location.pathname)) return;
+      if (!e.target || !e.target.closest || !e.target.closest(SEL.message)) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      heldClick = e.target;
+    },
+    true
+  );
+  window.addEventListener('popstate', () => {
+    const el = heldClick;
+    heldClick = null;
+    if (el) setTimeout(() => el.isConnected && onThread() && el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })), 80);
+  });
   for (const method of ['pushState', 'replaceState']) {
     const original = history[method];
     history[method] = function (...args) {
