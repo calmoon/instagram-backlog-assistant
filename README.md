@@ -30,7 +30,7 @@ No Tampermonkey em Chrome recente, também é preciso ligar **Permitir scripts d
 | `O` | abre o item no visualizador do Instagram |
 | `R` | responde ao item sem a conversa pular pro fim |
 | `L` | mostra a lista de todos os itens |
-| `H` | recolhe o painel numa pílula na barra do topo |
+| `H` | recolhe o painel numa pílula na barra do topo (com tudo feito, ela mostra **Em dia ✓**) |
 
 Os atalhos não funcionam enquanto você digita na caixa de mensagem.
 

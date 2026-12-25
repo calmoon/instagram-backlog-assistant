@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram DM Backlog Assistant
 // @namespace    ig-backlog-assistant
-// @version      2.6.1
+// @version      2.6.2
 // @description  Fila dos compartilhamentos recebidos numa DM, do mais antigo pro mais novo, com pulo instantâneo, destaque, progresso salvo e resposta rápida pelo visualizador. Só age no Instagram quando você aciona um botão ou atalho do painel.
 // @homepageURL  https://github.com/calmoon/instagram-backlog-assistant
 // @supportURL   https://github.com/calmoon/instagram-backlog-assistant/issues
@@ -4568,6 +4568,8 @@
 .iba-pill{background:#1c1c1e;border:1px solid #3a3a3c;border-radius:22px;padding:9px 15px;cursor:pointer;font-weight:700;box-shadow:0 6px 20px rgba(0,0,0,.45);display:flex;gap:8px;align-items:center;color:#f5f5f5}
 .iba-pill:hover{background:#28282b}
 .iba-pill small{color:#a8a8a8;font-weight:500}
+.iba-pill.iba-alldone{border-color:rgba(126,224,90,.45)}
+.iba-alldone-t{color:#7ee05a;white-space:nowrap}
 .iba-pct{font-variant-numeric:tabular-nums;min-width:2.6em;text-align:right}
 /* pílula "começar" ainda não clicada: borda em gradiente girando, onda que se espalha e o 📥 dando um pulinho */
 .iba-start-ic{display:inline-block;margin-right:-3px}
@@ -5947,6 +5949,20 @@ body.iba-picking ${SEL.message}:hover{outline:3px solid #58c322!important;outlin
       if (app.loading) {
         app.pillPct = h('span', { class: 'iba-pct' }, pctText());
         root.append(h('button', { class: 'iba-pill', title: 'Carregando a conversa. Abrir painel (H)', onclick: toggleCollapse }, miniSpin(), app.pillPct, h('small', null, reading ? 'lendo a fila' : 'retomando'), testBadge()));
+        applyPos(root);
+        return;
+      }
+      if (q.length && done === q.length && !queuePartial()) {
+        // fila toda lida e toda feita: dá pra ver que não há nada a fazer sem abrir o painel
+        root.append(
+          h(
+            'button',
+            { class: 'iba-pill iba-alldone', title: `Tudo em dia: ${done} de ${q.length} feitos. Abrir painel (H)`, onclick: toggleCollapse },
+            h('span', null, '📥'),
+            h('span', { class: 'iba-alldone-t' }, 'Em dia ✓'),
+            testBadge()
+          )
+        );
         applyPos(root);
         return;
       }
